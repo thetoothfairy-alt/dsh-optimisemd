@@ -48,6 +48,12 @@ enum Cmd {
         /// Rebuild the index instead of searching.
         #[arg(long)]
         reindex: bool,
+        /// Ask the code map only, and never fall back to the text index.
+        #[arg(long, conflicts_with = "docs")]
+        code: bool,
+        /// Ask the text index only, and never ask the code map.
+        #[arg(long)]
+        docs: bool,
         /// The question (plain words); passed to the finder.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         query: Vec<String>,
@@ -276,7 +282,12 @@ fn run(root: &Path, cmd: Cmd) -> Result<i32, Box<dyn std::error::Error>> {
         }
         Cmd::Export => export(root),
         Cmd::Index => index(root),
-        Cmd::Find { reindex, query } => find(root, reindex, query),
+        Cmd::Find {
+            reindex,
+            code,
+            docs,
+            query,
+        } => find(root, reindex, code, docs, query),
         Cmd::Slim(a) => slim::run(
             root,
             slim::SlimArgs {
@@ -764,11 +775,121 @@ fn index(root: &Path) -> Result<i32, Box<dyn std::error::Error>> {
     Ok(status.code().unwrap_or(1))
 }
 
-fn find(root: &Path, reindex: bool, query: Vec<String>) -> Result<i32, Box<dyn std::error::Error>> {
-    let Some(bin) = finder(root) else {
-        eprintln!("find: no dsh-belfind binary: (cd tools/belfind && cargo build --release)");
-        return Ok(1);
-    };
+/// Is this one word shaped like a symbol rather than prose? Only a symbol is worth asking the code
+/// map: everything else is a document question, and the text index answers those far better (it
+/// names a section; the map only names a file). A plain lowercase word is deliberately NOT a
+/// symbol — "finder" is both a function and an everyday word, and the text index is right more often.
+fn is_symbol_shaped(token: &str) -> bool {
+    if token.is_empty() || token.len() > 96 || token.contains(char::is_whitespace) {
+        return false;
+    }
+    const FILE_SUFFIXES: [&str; 12] = [
+        ".md", ".sh", ".json", ".yml", ".yaml", ".toml", ".rs", ".ts", ".js", ".py", ".txt", ".css",
+    ];
+    if FILE_SUFFIXES.iter().any(|s| token.ends_with(s)) {
+        return false;
+    }
+    let core = token.trim_end_matches(['?', '.', ',', ':']).trim();
+    if core.contains("::") || core.contains('(') {
+        return true;
+    }
+    if core.contains('_') {
+        return true;
+    }
+    // camelCase, PascalCase and SCREAMINGCASE; a lowercase word stays a word.
+    core.as_bytes()
+        .windows(2)
+        .any(|w| w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase())
+}
+
+/// A find query that is really a question about code structure, turned into one map verb and one
+/// name. `None` means "this is a document question": it goes to the text index untouched.
+fn code_query(query: &[String]) -> Option<(String, String)> {
+    let joined = query.join(" ");
+    let s = joined
+        .trim()
+        .trim_matches(|c| c == '`' || c == '"' || c == '\'');
+    if s.is_empty() {
+        return None;
+    }
+    let lower = s.to_ascii_lowercase();
+    for prefix in [
+        "who calls ",
+        "what calls ",
+        "callers of ",
+        "who uses ",
+        "who invokes ",
+        "what uses ",
+    ] {
+        if lower.starts_with(prefix) {
+            let name = s[prefix.len()..].trim().trim_end_matches(['?', '.', ',']);
+            if is_symbol_shaped(name) {
+                return Some(("callers".to_string(), name.to_string()));
+            }
+        }
+    }
+    for prefix in [
+        "def ",
+        "define ",
+        "definition of ",
+        "where is ",
+        "where's ",
+        "where does ",
+        "locate ",
+        "outline ",
+    ] {
+        if lower.starts_with(prefix) {
+            let mut name = s[prefix.len()..].trim().trim_end_matches(['?', '.', ',']);
+            for suffix in [" defined", " declared", " live", " located", " come from"] {
+                if let Some(stripped) = name.strip_suffix(suffix) {
+                    name = stripped.trim();
+                }
+            }
+            if is_symbol_shaped(name) {
+                return Some(("def".to_string(), name.to_string()));
+            }
+        }
+    }
+    if is_symbol_shaped(s) {
+        return Some(("def".to_string(), s.to_string()));
+    }
+    None
+}
+
+/// Ask the code map (scripts/graphify.sh) and return a real answer. Every way the map can fail —
+/// not installed, no map, a name that fits many definitions, a broken extraction — returns None so
+/// the caller falls back to the text index. The map must never be a hard dependency of `find`.
+fn graph_answer(root: &Path, verb: &str, name: &str) -> Option<String> {
+    let script = root.join("scripts/graphify.sh");
+    if !script.is_file() {
+        return None;
+    }
+    let out = optimisemd_core::util::run_script_with_args(&script, root, &[verb, name]).ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if text.is_empty() {
+        return None;
+    }
+    let low = text.to_ascii_lowercase();
+    let refused = text.starts_with("no map at")
+        || text.starts_with("no graph at")
+        || text.starts_with("graphify is not installed")
+        || (text.starts_with('"') && low.contains(" definitions"));
+    if refused {
+        return None;
+    }
+    Some(text)
+}
+
+fn find(
+    root: &Path,
+    reindex: bool,
+    code: bool,
+    docs: bool,
+    query: Vec<String>,
+) -> Result<i32, Box<dyn std::error::Error>> {
     let mut reindex = reindex;
     let mut query = query;
     // `find index` (the whole query) is the reindex shorthand; a QUESTION beginning with the word
@@ -784,6 +905,36 @@ fn find(root: &Path, reindex: bool, query: Vec<String>) -> Result<i32, Box<dyn s
         }
         return Ok(0);
     }
+    // Structure first, prose second: a symbol question is answered from the map in about 35 tokens
+    // instead of a file read. A question in plain words never reaches this branch, and a map that
+    // cannot answer costs a fallback, not an error — unless --code asked for the map alone.
+    if !reindex && !docs {
+        match code_query(&query) {
+            Some((verb, name)) => {
+                if let Some(answer) = graph_answer(root, &verb, &name) {
+                    println!("{answer}");
+                    return Ok(0);
+                }
+                if code {
+                    eprintln!("find: the code map has no answer for {name:?} (--code asks it alone)");
+                    return Ok(4);
+                }
+            }
+            None => {
+                if code {
+                    eprintln!(
+                        "find: --code needs a symbol, not a question: \"{}\"",
+                        query.join(" ")
+                    );
+                    return Ok(4);
+                }
+            }
+        }
+    }
+    let Some(bin) = finder(root) else {
+        eprintln!("find: no dsh-belfind binary: (cd tools/belfind && cargo build --release)");
+        return Ok(1);
+    };
     // A fresh checkout or a cleaned corpus must not silently answer from less: rebuild what the finder reads.
     let pieces = [
         "memory/logs/session-digest.md",

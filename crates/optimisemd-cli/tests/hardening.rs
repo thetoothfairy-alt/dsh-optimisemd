@@ -256,3 +256,172 @@ fn the_reports_agree_on_a_session_whose_events_start_late() {
     let _ = fs::remove_dir_all(&root);
     let _ = fs::remove_dir_all(&home);
 }
+
+/// A root with the finder stub and (optionally) a code-map stub that either answers or misses.
+/// Both stubs record their arguments, so a test can prove which one was asked.
+fn find_fixture(label: &str, map: Option<&str>) -> (PathBuf, PathBuf) {
+    let root = temp(label);
+    let home = temp(&format!("{label}-home"));
+    for p in [
+        "memory/logs/session-digest.md",
+        "memory/logs/memento-export.md",
+        "memory/logs/find-index.json",
+    ] {
+        fs::create_dir_all(root.join(p).parent().unwrap()).unwrap();
+        fs::write(root.join(p), "stub\n").unwrap();
+    }
+    fs::create_dir_all(root.join("bin")).unwrap();
+    let stub = root.join("bin/dsh-belfind");
+    fs::write(
+        &stub,
+        "#!/usr/bin/env bash\nprintf '%s\\n' \"$@\" > \"$(dirname \"$0\")/finder-args.txt\"\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    if let Some(body) = map {
+        fs::create_dir_all(root.join("scripts")).unwrap();
+        let script = root.join("scripts/graphify.sh");
+        fs::write(
+            &script,
+            format!(
+                "#!/usr/bin/env bash\nprintf '%s\\n' \"$@\" > \"$(dirname \"$0\")/map-args.txt\"\n{body}"
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+    (root, home)
+}
+
+fn asker(root: &Path, name: &str) -> Option<String> {
+    fs::read_to_string(root.join(name)).ok()
+}
+
+// The map answers a symbol question in a line; the text index is for prose. Ask the cheap one
+// first, and only fall back when it genuinely cannot answer.
+#[test]
+fn find_asks_the_code_map_for_a_symbol_and_falls_back_when_it_misses() {
+    if !optimisemd_core::util::shell_available() {
+        return no_shell("find routing a symbol to the code map");
+    }
+    // The map knows the name: answer it, and never touch the text index.
+    let (root, home) = find_fixture(
+        "route-hit",
+        Some("echo 'scripts/commit.sh:34  locked_paths() { :; }'\nexit 0\n"),
+    );
+    let out = run(&root, &home, &["find", "locked_paths"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(said.contains("scripts/commit.sh:34"), "{said}");
+    assert_eq!(
+        asker(&root, "scripts/map-args.txt")
+            .as_deref()
+            .map(|a| a.lines().collect::<Vec<_>>()),
+        Some(vec!["def", "locked_paths"]),
+        "a bare symbol is a definition lookup"
+    );
+    assert!(
+        asker(&root, "bin/finder-args.txt").is_none(),
+        "an answered symbol must not also cost a text search"
+    );
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&home);
+
+    // "who calls X" asks a different question; a refusal (exit 4) falls through to the text index.
+    let (root, home) = find_fixture(
+        "route-miss",
+        Some("echo \"not found: no symbol matching '$2'\"\nexit 4\n"),
+    );
+    let out = run(&root, &home, &["find", "who", "calls", "locked_paths"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        asker(&root, "scripts/map-args.txt")
+            .as_deref()
+            .map(|a| a.lines().collect::<Vec<_>>()),
+        Some(vec!["callers", "locked_paths"])
+    );
+    assert_eq!(
+        asker(&root, "bin/finder-args.txt")
+            .as_deref()
+            .map(|a| a.lines().collect::<Vec<_>>()),
+        Some(vec!["find", "who", "calls", "locked_paths"]),
+        "a map miss must fall back to the text index, not fail"
+    );
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&home);
+
+    // A question in plain words is a document question: the map is never asked.
+    let (root, home) = find_fixture("route-prose", Some("echo 'should not be asked'\nexit 0\n"));
+    let out = run(&root, &home, &["find", "what", "does", "the", "bas", "runbook", "say"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        asker(&root, "scripts/map-args.txt").is_none(),
+        "prose must not be sent to the code map"
+    );
+    assert_eq!(
+        asker(&root, "bin/finder-args.txt")
+            .as_deref()
+            .map(|a| a.lines().collect::<Vec<_>>()),
+        Some(vec!["find", "what", "does", "the", "bas", "runbook", "say"])
+    );
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&home);
+}
+
+// Each source can be asked alone. --docs keeps the graph out of the answer entirely; --code
+// refuses rather than quietly answering from somewhere else.
+#[test]
+fn find_can_be_pinned_to_one_source() {
+    if !optimisemd_core::util::shell_available() {
+        return no_shell("find pinning to one source");
+    }
+    let (root, home) = find_fixture(
+        "pin-docs",
+        Some("echo 'scripts/commit.sh:34  locked_paths() { :; }'\nexit 0\n"),
+    );
+    let out = run(&root, &home, &["find", "--docs", "locked_paths"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        asker(&root, "scripts/map-args.txt").is_none(),
+        "--docs must never ask the code map"
+    );
+    assert_eq!(
+        asker(&root, "bin/finder-args.txt")
+            .as_deref()
+            .map(|a| a.lines().collect::<Vec<_>>()),
+        Some(vec!["find", "locked_paths"])
+    );
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&home);
+
+    // --code with a question: refused, and nothing is asked on the owner's behalf.
+    let (root, home) = find_fixture(
+        "pin-code-prose",
+        Some("echo 'scripts/commit.sh:34  locked_paths() { :; }'\nexit 0\n"),
+    );
+    let out = run(&root, &home, &["find", "--code", "how", "do", "i", "finalise", "a", "bas"]);
+    assert_eq!(out.status.code(), Some(4));
+    assert!(asker(&root, "scripts/map-args.txt").is_none());
+    assert!(asker(&root, "bin/finder-args.txt").is_none());
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&home);
+
+    // --code with a symbol the map does not know: refused, not silently searched as text.
+    let (root, home) = find_fixture(
+        "pin-code-miss",
+        Some("echo \"not found: no symbol matching '$2'\"\nexit 4\n"),
+    );
+    let out = run(&root, &home, &["find", "--code", "NoSuchSymbolXyz"]);
+    assert_eq!(out.status.code(), Some(4));
+    assert!(asker(&root, "bin/finder-args.txt").is_none());
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&home);
+}
