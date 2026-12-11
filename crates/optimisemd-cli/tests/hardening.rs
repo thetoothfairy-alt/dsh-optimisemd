@@ -318,7 +318,11 @@ fn find_asks_the_code_map_for_a_symbol_and_falls_back_when_it_misses() {
         Some("echo 'scripts/commit.sh:34  locked_paths() { :; }'\nexit 0\n"),
     );
     let out = run(&root, &home, &["find", "locked_paths"]);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let said = String::from_utf8_lossy(&out.stdout);
     assert!(said.contains("scripts/commit.sh:34"), "{said}");
     assert_eq!(
@@ -341,7 +345,11 @@ fn find_asks_the_code_map_for_a_symbol_and_falls_back_when_it_misses() {
         Some("echo \"not found: no symbol matching '$2'\"\nexit 4\n"),
     );
     let out = run(&root, &home, &["find", "who", "calls", "locked_paths"]);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(
         asker(&root, "scripts/map-args.txt")
             .as_deref()
@@ -360,8 +368,16 @@ fn find_asks_the_code_map_for_a_symbol_and_falls_back_when_it_misses() {
 
     // A question in plain words is a document question: the map is never asked.
     let (root, home) = find_fixture("route-prose", Some("echo 'should not be asked'\nexit 0\n"));
-    let out = run(&root, &home, &["find", "what", "does", "the", "bas", "runbook", "say"]);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = run(
+        &root,
+        &home,
+        &["find", "what", "does", "the", "bas", "runbook", "say"],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert!(
         asker(&root, "scripts/map-args.txt").is_none(),
         "prose must not be sent to the code map"
@@ -388,7 +404,11 @@ fn find_can_be_pinned_to_one_source() {
         Some("echo 'scripts/commit.sh:34  locked_paths() { :; }'\nexit 0\n"),
     );
     let out = run(&root, &home, &["find", "--docs", "locked_paths"]);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert!(
         asker(&root, "scripts/map-args.txt").is_none(),
         "--docs must never ask the code map"
@@ -407,7 +427,11 @@ fn find_can_be_pinned_to_one_source() {
         "pin-code-prose",
         Some("echo 'scripts/commit.sh:34  locked_paths() { :; }'\nexit 0\n"),
     );
-    let out = run(&root, &home, &["find", "--code", "how", "do", "i", "finalise", "a", "bas"]);
+    let out = run(
+        &root,
+        &home,
+        &["find", "--code", "how", "do", "i", "finalise", "a", "bas"],
+    );
     assert_eq!(out.status.code(), Some(4));
     assert!(asker(&root, "scripts/map-args.txt").is_none());
     assert!(asker(&root, "bin/finder-args.txt").is_none());
@@ -422,6 +446,54 @@ fn find_can_be_pinned_to_one_source() {
     let out = run(&root, &home, &["find", "--code", "NoSuchSymbolXyz"]);
     assert_eq!(out.status.code(), Some(4));
     assert!(asker(&root, "bin/finder-args.txt").is_none());
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&home);
+}
+
+// The document map is an optional layer: nothing that reads memories may be stopped by a map that is
+// missing, broken or refuses to run. A failed sync is a warning and a successful exit.
+#[test]
+fn graph_sync_never_fails_the_command_when_the_map_does() {
+    if !optimisemd_core::util::shell_available() {
+        return no_shell("graph sync surviving a broken map script");
+    }
+    let root = temp("sync-broken");
+    let home = temp("sync-broken-home");
+    fs::create_dir_all(root.join("scripts")).unwrap();
+    let script = root.join("scripts/graphify.sh");
+    fs::write(
+        &script,
+        "#!/bin/sh\necho 'notes sync: extraction failed' >&2\nexit 3\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let out = run(&root, &home, &["graph-sync"]);
+    assert!(
+        out.status.success(),
+        "a failed sync must not fail the command: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("the map layer stopped (exit 3)"), "{said}");
+    assert!(said.contains("memories are unaffected"), "{said}");
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&home);
+
+    // No wrapper at all (a fresh clone, a machine without the document layer): say so, exit 0.
+    let root = temp("sync-absent");
+    let home = temp("sync-absent-home");
+    let out = run(&root, &home, &["graph-sync", "--all"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("no scripts/graphify.sh here"), "{said}");
     let _ = fs::remove_dir_all(&root);
     let _ = fs::remove_dir_all(&home);
 }

@@ -58,6 +58,12 @@ enum Cmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         query: Vec<String>,
     },
+    /// Add the memory chain (daily logs, MEMORY.md, lessons, landmines, details) to the document map.
+    GraphSync {
+        /// Extract every memory file the map does not hold at its current content, not just the last two days.
+        #[arg(long)]
+        all: bool,
+    },
     /// Measure the always-read markdown surface against a baseline commit (writes docs/md-slimming-report.md).
     Slim(SlimCliArgs),
     /// Measure the counts in docs/memory-process.md; --write rewrites the block.
@@ -288,6 +294,7 @@ fn run(root: &Path, cmd: Cmd) -> Result<i32, Box<dyn std::error::Error>> {
             docs,
             query,
         } => find(root, reindex, code, docs, query),
+        Cmd::GraphSync { all } => graph_sync(root, all),
         Cmd::Slim(a) => slim::run(
             root,
             slim::SlimArgs {
@@ -883,6 +890,36 @@ fn graph_answer(root: &Path, verb: &str, name: &str) -> Option<String> {
     Some(text)
 }
 
+/// Add the memory chain to the document layer, through the workspace's own wrapper. The map is an
+/// optional layer — a missing graphify, a sleeping local model or a failed extraction is a warning
+/// and exit 0, because nothing that reads memories needs the graph to work.
+fn graph_sync(root: &Path, all: bool) -> Result<i32, Box<dyn std::error::Error>> {
+    let script = root.join("scripts/graphify.sh");
+    if !script.is_file() {
+        eprintln!("graph sync: no scripts/graphify.sh here — nothing to sync");
+        return Ok(0);
+    }
+    let mut args: Vec<&str> = vec!["sync-notes"];
+    if all {
+        args.push("--all");
+    }
+    match optimisemd_core::util::run_script_status(&script, root, &args) {
+        Ok(st) if st.success() => Ok(0),
+        Ok(st) => {
+            eprintln!(
+                "graph sync: the map layer stopped (exit {}) — memories are unaffected; \
+                 the next run resumes from the files already extracted",
+                st.code().unwrap_or(-1)
+            );
+            Ok(0)
+        }
+        Err(e) => {
+            eprintln!("graph sync: could not run the sync ({e}) — memories are unaffected");
+            Ok(0)
+        }
+    }
+}
+
 fn find(
     root: &Path,
     reindex: bool,
@@ -916,7 +953,9 @@ fn find(
                     return Ok(0);
                 }
                 if code {
-                    eprintln!("find: the code map has no answer for {name:?} (--code asks it alone)");
+                    eprintln!(
+                        "find: the code map has no answer for {name:?} (--code asks it alone)"
+                    );
                     return Ok(4);
                 }
             }
