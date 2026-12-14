@@ -71,6 +71,8 @@ pub enum StoreError {
 pub struct Store {
     conn: Connection,
     budgets: Budgets,
+    /// True for the handle `open_readonly` builds: a recall on it must not try to write the audit row.
+    readonly: bool,
 }
 
 /// A write transaction that holds the database's write lock from the first statement (BEGIN IMMEDIATE),
@@ -138,7 +140,11 @@ impl Store {
                  session_id text not null default ''
              );",
         )?;
-        Ok(Self { conn, budgets })
+        Ok(Self {
+            conn,
+            budgets,
+            readonly: false,
+        })
     }
 
     /// A read-only handle for the read paths (list, query, verify, history, export): it creates
@@ -152,6 +158,7 @@ impl Store {
         Ok(Self {
             conn,
             budgets: Budgets::default(),
+            readonly: true,
         })
     }
 
@@ -176,6 +183,11 @@ impl Store {
         source: &str,
         session: &str,
     ) -> Result<(), StoreError> {
+        // The audit row is a write, so a read-only handle (the CLI's tier0 reads) cannot record it;
+        // querying must still work there, and the doc comment on open_readonly promises no writes.
+        if self.readonly {
+            return Ok(());
+        }
         self.conn.execute(
             "insert into audit (ts,action,track,scope,entry_id,text,outcome,source,session_id) values (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
             rusqlite::params![Self::now_ms(), action, track, scope, id, text, outcome, source, session],
@@ -1005,5 +1017,35 @@ mod history_tests {
         let rows = store.history(10).unwrap();
         let actions: Vec<&str> = rows.iter().map(|r| r.action.as_str()).collect();
         assert_eq!(actions, ["recalled", "remove", "replace", "add"]);
+    }
+
+    #[test]
+    fn query_works_on_the_readonly_handle_without_writing_an_audit_row() {
+        let dir = std::env::temp_dir().join(format!("optimisemd-readonly-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("m.db");
+        {
+            let store = Store::open(&path, Budgets::default()).unwrap();
+            store
+                .add(
+                    "user",
+                    "user-global",
+                    "telegram watchdog runs every minute",
+                    &[],
+                    "test",
+                    "",
+                    "",
+                    "",
+                )
+                .unwrap();
+        }
+        let hits = {
+            let read = Store::open_readonly(&path).unwrap();
+            let hits = read.query("watchdog", 5, "").unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(read.history(10).unwrap().len(), 1);
+            hits
+        };
+        assert_eq!(hits[0].text, "telegram watchdog runs every minute");
     }
 }
