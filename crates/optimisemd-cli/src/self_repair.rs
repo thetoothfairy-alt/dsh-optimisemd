@@ -634,18 +634,35 @@ fn check_discovery(root: &Path, r: &mut Reporter) {
         r.ok("discovery", line);
         return;
     }
+    let skills: Vec<&str> = text
+        .lines()
+        .filter_map(|l| l.strip_prefix("SKILL named nowhere an agent reads: "))
+        .collect();
     let unlisted = text
         .lines()
         .filter(|l| l.starts_with("RUNBOOK not in"))
         .count();
     let proof = text.lines().filter(|l| l.starts_with("proof gap:")).count();
-    r.open(
-        "discovery",
-        format!(
-            "{unlisted} runbook(s) unlisted, {proof} without a stated proof — {}",
-            last_line(&text)
-        ),
-    );
+    let mut problems = Vec::new();
+    if !skills.is_empty() {
+        problems.push(format!(
+            "{} skill(s) named nowhere an agent reads ({})",
+            skills.len(),
+            skills.join(", ")
+        ));
+    }
+    if unlisted > 0 {
+        problems.push(format!("{unlisted} runbook(s) unlisted"));
+    }
+    if proof > 0 {
+        problems.push(format!("{proof} without a stated proof"));
+    }
+    let detail = if problems.is_empty() {
+        last_line(&text)
+    } else {
+        problems.join(", ")
+    };
+    r.open("discovery", detail);
 }
 
 fn last_commit_date(root: &Path, path: &str) -> Option<String> {

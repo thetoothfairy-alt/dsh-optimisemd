@@ -204,7 +204,7 @@ fn self_repair_reports_the_broken_guards_without_repairing_them_by_guess() {
     script(
         &root,
         "scripts/check-discovery-coverage.sh",
-        "#!/bin/sh\nprintf 'RUNBOOK not in docs/workflows.md: unifi.md\\n'\nexit 1\n",
+        "#!/bin/sh\nprintf 'SKILL named nowhere an agent reads: browser-use\\nRUNBOOK not in docs/workflows.md: unifi.md\\n'\nexit 1\n",
     );
     script(&root, "tools/wschk/tests/parity.sh", "#!/bin/sh\nfail=0\n");
     fs::create_dir_all(root.join("memory/nightly")).unwrap();
@@ -217,6 +217,8 @@ fn self_repair_reports_the_broken_guards_without_repairing_them_by_guess() {
     let text = String::from_utf8_lossy(&out.stdout);
     assert_eq!(out.status.code(), Some(1), "{text}");
     assert!(text.contains("discovery"), "{text}");
+    assert!(text.contains("browser-use"), "{text}");
+    assert!(!text.contains("0 runbook(s) unlisted"), "{text}");
     assert!(text.contains("parity"), "{text}");
     assert!(text.contains("nightly"), "{text}");
 }
