@@ -199,6 +199,12 @@ struct MergeArgs {
     track: String,
     #[arg(long, default_value = "user-global")]
     scope: String,
+    /// Destination workspace; needed when the matched notes live in different workspaces.
+    #[arg(long)]
+    workspace: Option<String>,
+    /// Destination agent layer; needed when the matched notes live in different layers.
+    #[arg(long)]
+    agent: Option<String>,
 }
 
 #[derive(Args)]
@@ -213,6 +219,12 @@ struct AddArgs {
     tags: String,
     #[arg(long, default_value = "cli")]
     source: String,
+    /// Workspace the note belongs to; defaults to --root.
+    #[arg(long)]
+    workspace: Option<String>,
+    /// Agent layer; empty is the shared layer.
+    #[arg(long)]
+    agent: Option<String>,
 }
 
 #[derive(Args)]
@@ -474,6 +486,13 @@ fn promote(root: &Path, a: PromoteArgs) -> Result<i32, Box<dyn std::error::Error
     Ok(0)
 }
 
+/// A location flag names the same workspace the tool resolves in JavaScript: absolute, with no
+/// Windows verbatim prefix. It is not a filesystem existence check — a workspace may be a new folder.
+fn absolute_location(value: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let path = std::path::absolute(Path::new(value))?;
+    Ok(reports::unverbatim(path).to_string_lossy().into_owned())
+}
+
 fn tier0(root: &Path, args: Tier0Args) -> Result<i32, Box<dyn std::error::Error>> {
     let writes = matches!(
         args.cmd,
@@ -500,8 +519,8 @@ fn tier0(root: &Path, args: Tier0Args) -> Result<i32, Box<dyn std::error::Error>
     match args.cmd {
         Tier0Cmd::List => {
             let entries = store.list_entries()?;
-            let user = store.usage("user", "user-global")?;
-            let agent = store.usage("agent", "workspace")?;
+            let user = store.usage_track("user")?;
+            let agent = store.usage_track("agent")?;
             println!(
                 "store {} · user {}/{} · agent {}/{}",
                 path.display(),
@@ -528,7 +547,20 @@ fn tier0(root: &Path, args: Tier0Args) -> Result<i32, Box<dyn std::error::Error>
                 .map(|t| t.trim().to_string())
                 .filter(|t| !t.is_empty())
                 .collect();
-            let id = store.add(&a.track, &a.scope, &a.text, &tags, &a.source, "", "", "")?;
+            let workspace = match a.workspace.as_deref() {
+                Some(w) => absolute_location(w)?,
+                None => root.to_string_lossy().into_owned(),
+            };
+            let id = store.add(
+                &a.track,
+                &a.scope,
+                &a.text,
+                &tags,
+                &a.source,
+                &workspace,
+                a.agent.as_deref().unwrap_or(""),
+                "",
+            )?;
             println!("added {id}");
             refresh(root);
         }
@@ -591,7 +623,20 @@ fn tier0(root: &Path, args: Tier0Args) -> Result<i32, Box<dyn std::error::Error>
                 path.with_file_name(format!("memory.db.bak-{stamp}-{}", std::process::id()));
             store.backup_to(&backup)?;
             println!("backup: {}", backup.display());
-            let id = store.merge(&m.matches, &m.track, &m.scope, &m.text, &tags, "cli")?;
+            let workspace = match m.workspace.as_deref() {
+                Some(w) => Some(absolute_location(w)?),
+                None => None,
+            };
+            let id = store.merge_at(
+                &m.matches,
+                &m.track,
+                &m.scope,
+                &m.text,
+                &tags,
+                "cli",
+                workspace.as_deref(),
+                m.agent.as_deref(),
+            )?;
             println!("merged {} entr(ies) into {id}", m.matches.len());
             refresh(root);
         }
@@ -607,8 +652,8 @@ fn verify(
     report_only: bool,
 ) -> Result<i32, Box<dyn std::error::Error>> {
     let mut findings: Vec<String> = Vec::new();
-    let user = store.usage("user", "user-global")?;
-    let agent = store.usage("agent", "workspace")?;
+    let user = store.usage_track("user")?;
+    let agent = store.usage_track("agent")?;
     let user_cap = store.cap("user");
     let agent_cap = store.cap("agent");
     if user > user_cap || agent > agent_cap {

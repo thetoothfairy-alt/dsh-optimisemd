@@ -175,7 +175,7 @@ impl Repo {
             }
         }
         if let Some(d) = detail {
-            if d.contains("\n##") {
+            if d.lines().any(|l| l.trim_start().starts_with("##")) {
                 return Err(RepoError::Invalid(
                     "detail must not smuggle headings (no line starting with ##)".into(),
                 ));
@@ -184,8 +184,7 @@ impl Repo {
         let memory = self.memory_path();
         let body = fs::read_to_string(&memory)?;
         // Duplicate = the same fact already in a ROW. Prose or a heading that happens to quote the
-        // words is not an index row, and rows sharing only a long opening are two rows, not one.
-        let needle: String = text.chars().take(60).collect();
+        // words is not an index row, and a shared opening is not the same fact.
         for line in body.lines() {
             let Some(rest) = line.strip_prefix("- **") else {
                 continue;
@@ -194,8 +193,8 @@ impl Repo {
                 continue;
             };
             let t = &rest[..mid];
-            if t == text || t.starts_with(&needle) {
-                return Err(RepoError::Duplicate(needle));
+            if t == text {
+                return Err(RepoError::Duplicate(text.to_string()));
             }
         }
         let row = format!("- **{text}** ({date}) — `{pointer}`");
@@ -304,11 +303,14 @@ impl Repo {
         }
         if let Some(p) = &part_path {
             if p.exists() && p.is_file() {
+                // Keep the two kinds of file in separate folders: a part called MEMORY.md, or
+                // named for the same day, must not overwrite this save's other backup.
                 let name = p
                     .file_name()
                     .map(|n| n.to_string_lossy().to_string())
                     .unwrap_or_else(|| "part.md".into());
-                let dst = backup.join(name);
+                let dst = backup.join("parts").join(name);
+                std::fs::create_dir_all(dst.parent().unwrap())?;
                 std::fs::copy(p, &dst)?;
                 saved.push((p.clone(), dst));
             }
@@ -318,7 +320,8 @@ impl Repo {
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_else(|| "day.md".into());
-            let dst = backup.join(name);
+            let dst = backup.join("days").join(name);
+            std::fs::create_dir_all(dst.parent().unwrap())?;
             std::fs::copy(&day_path, &dst)?;
             saved.push((day_path.clone(), dst));
         }
@@ -1042,6 +1045,178 @@ mod hardening_tests {
         );
         assert!(out.is_err(), "{out:?}");
         assert_eq!(fs::read_to_string(dir.join("MEMORY.md")).unwrap(), before);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_indented_heading_is_refused_on_the_first_or_a_later_line() {
+        let dir = workspace("indentedheading");
+        let repo = Repo::new(&dir);
+        let before = fs::read_to_string(dir.join("MEMORY.md")).unwrap();
+        for detail in [
+            "  ## Injected heading\nbody",
+            "## First-line heading\nbody\n  ## Later indented heading",
+        ] {
+            let out = repo.save(
+                "A fact that must not be written.",
+                "2026-11-13",
+                "docs/memory-details/01.md",
+                None,
+                None,
+                None,
+                Some(detail),
+            );
+            assert!(matches!(out, Err(RepoError::Invalid(_))), "{out:?}");
+            assert!(
+                format!("{out:?}").contains("headings"),
+                "the refusal must name the guard: {out:?}"
+            );
+            assert_eq!(fs::read_to_string(dir.join("MEMORY.md")).unwrap(), before);
+            assert!(!dir.join("memory/2026-11-13.md").exists());
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_first_line_heading_is_refused() {
+        let dir = workspace("firstheading");
+        let repo = Repo::new(&dir);
+        let before = fs::read_to_string(dir.join("MEMORY.md")).unwrap();
+        let out = repo.save(
+            "A fact that must not be written.",
+            "2026-11-13",
+            "docs/memory-details/01.md",
+            None,
+            None,
+            None,
+            Some("## Injected heading\nbody"),
+        );
+        assert!(matches!(out, Err(RepoError::Invalid(_))), "{out:?}");
+        assert!(
+            format!("{out:?}").contains("headings"),
+            "the refusal must name the guard: {out:?}"
+        );
+        assert_eq!(fs::read_to_string(dir.join("MEMORY.md")).unwrap(), before);
+        assert!(!dir.join("memory/2026-11-13.md").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_distinct_fact_with_a_shared_sixty_character_prefix_is_not_a_duplicate() {
+        let dir = workspace("sharedprefix");
+        let repo = Repo::new(&dir);
+        let prefix = "x".repeat(60);
+        let first = format!("{prefix} with its own ending.");
+        let second = format!("{prefix} with a different ending.");
+        assert!(first.chars().count() <= 200 && second.chars().count() <= 200);
+        repo.save(
+            &first,
+            "2026-11-13",
+            "docs/memory-details/01.md",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        repo.save(
+            &second,
+            "2026-11-13",
+            "docs/memory-details/01.md",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let body = fs::read_to_string(dir.join("MEMORY.md")).unwrap();
+        assert!(body.contains(&first), "{body}");
+        assert!(body.contains(&second), "{body}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_save_does_not_put_a_part_named_memory_md_into_the_index() {
+        let dir = workspace("partmem");
+        fs::create_dir_all(dir.join("scripts")).unwrap();
+        let gate = dir.join("scripts/check-memory-index.sh");
+        fs::write(
+            &gate,
+            "#!/usr/bin/env bash\necho 'MEMORY.md:3: a planted finding'; echo 'indexes 1 · fact rows 0 · findings 1'; exit 1\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&gate, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let repo = Repo::new(&dir);
+        let index = dir.join("MEMORY.md");
+        let part = dir.join("docs/memory-details/MEMORY.md");
+        fs::write(&part, "# A part named like the index\n\nOriginal detail.\n").unwrap();
+        let before_index = fs::read_to_string(&index).unwrap();
+        let before_part = fs::read_to_string(&part).unwrap();
+        let out = repo.save_checked(
+            "A fact whose detail lands in the part.",
+            "2026-11-13",
+            "docs/memory-details/MEMORY.md",
+            None,
+            Some("MEMORY.md"),
+            Some("slug"),
+            Some("Detail that must not land in the index."),
+        );
+        assert!(
+            format!("{out:?}").contains("rolled back"),
+            "the failing check must roll the save back: {out:?}"
+        );
+        assert_eq!(fs::read_to_string(&index).unwrap(), before_index);
+        assert_eq!(fs::read_to_string(&part).unwrap(), before_part);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_save_does_not_restore_the_day_over_a_part_named_for_that_day() {
+        let dir = workspace("daycollide");
+        fs::create_dir_all(dir.join("scripts")).unwrap();
+        let gate = dir.join("scripts/check-memory-index.sh");
+        fs::write(
+            &gate,
+            "#!/usr/bin/env bash\necho 'MEMORY.md:3: a planted finding'; echo 'indexes 1 · fact rows 0 · findings 1'; exit 1\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&gate, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let repo = Repo::new(&dir);
+        let part = dir.join("docs/memory-details/2026-11-13.md");
+        let day = dir.join("memory/2026-11-13.md");
+        fs::create_dir_all(part.parent().unwrap()).unwrap();
+        fs::create_dir_all(day.parent().unwrap()).unwrap();
+        fs::write(
+            &part,
+            "# A part named like the day\n\nOriginal part detail.\n",
+        )
+        .unwrap();
+        fs::write(&day, "Original day note for 2026-11-13.\n").unwrap();
+        let before_part = fs::read_to_string(&part).unwrap();
+        let before_day = fs::read_to_string(&day).unwrap();
+        let out = repo.save_checked(
+            "A fact saved on the same day.",
+            "2026-11-13",
+            "docs/memory-details/2026-11-13.md",
+            None,
+            Some("2026-11-13.md"),
+            Some("slug"),
+            Some("Detail for the day-named part."),
+        );
+        assert!(
+            format!("{out:?}").contains("rolled back"),
+            "the failing check must roll the save back: {out:?}"
+        );
+        assert_eq!(fs::read_to_string(&part).unwrap(), before_part);
+        assert_eq!(fs::read_to_string(&day).unwrap(), before_day);
         let _ = fs::remove_dir_all(&dir);
     }
 }

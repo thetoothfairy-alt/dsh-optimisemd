@@ -147,6 +147,46 @@ fn self_repair_without_fix_writes_no_report() {
 }
 
 #[test]
+fn self_repair_reports_one_store_wide_usage_per_track() {
+    let root = temp("track-total");
+    let home = temp("track-total-home");
+    let db = home.join("dsh-optimisemd/memory.db");
+    fs::create_dir_all(db.parent().unwrap()).unwrap();
+    let store = optimisemd_core::Store::open(&db, Default::default()).unwrap();
+    store
+        .add(
+            "user",
+            "workspace",
+            &"W".repeat(900),
+            &[],
+            "test",
+            "/ws-a",
+            "",
+            "",
+        )
+        .unwrap();
+    store
+        .add(
+            "user",
+            "user-global",
+            &"G".repeat(900),
+            &[],
+            "test",
+            "",
+            "",
+            "",
+        )
+        .unwrap();
+    drop(store);
+    let out = run(&root, &home, &["self-repair"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("user 1800/2000 · agent 0/4000"),
+        "self-repair must count both scopes, not just one pair: {text}"
+    );
+}
+
+#[test]
 fn self_repair_rewrites_a_stale_measured_block() {
     let root = temp("counts");
     let home = temp("counts-home");
@@ -327,4 +367,113 @@ fn self_repair_says_a_healed_nightly_is_fixed_since() {
     let out = run(&root, &home, &["self-repair"]);
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("fixed since"), "{text}");
+}
+
+#[test]
+fn self_repair_sees_a_stale_export_whose_row_count_still_matches() {
+    let root = temp("export-stale");
+    let home = temp("export-stale-home");
+    let out = run(
+        &root,
+        &home,
+        &["tier0", "add", "--text", "A durable fact for export."],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let path = root.join("memory/logs/memento-export.md");
+    let original = fs::read_to_string(&path).unwrap();
+    let corrupted = original.replace("A durable fact for export.", "A different fact.");
+    assert_ne!(corrupted, original);
+    fs::write(&path, &corrupted).unwrap();
+    let rows_before = corrupted.lines().filter(|l| l.starts_with("- **")).count();
+    assert_eq!(
+        rows_before,
+        original.lines().filter(|l| l.starts_with("- **")).count()
+    );
+
+    let out = run(&root, &home, &["self-repair"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("[open] export:"),
+        "a stale export must be open even with the same row count: {text}"
+    );
+    assert!(
+        !text.contains("[ok]   export:"),
+        "a stale export must not be reported as matching: {text}"
+    );
+
+    let out = run(&root, &home, &["self-repair", "--fix"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("[fix]  export:"), "{text}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+}
+
+#[test]
+fn self_repair_rebuilds_a_digest_whose_row_count_still_matches() {
+    let root = temp("digest-stale");
+    fs::create_dir_all(root.join("docs")).unwrap();
+    let home = temp("digest-stale-home");
+    transcript(
+        &home
+            .join("sessions")
+            .join(ws_key(&root))
+            .join("session-one"),
+        "{\"createdAt\":1794796632985,\"type\":\"request/header\"}\n\
+         {\"type\":\"session/title\",\"data\":{\"title\":\"A real session\"}}\n",
+    );
+    let out = run(&root, &home, &["self-repair", "--fix"]);
+    assert!(
+        out.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let path = root.join("memory/logs/session-digest.md");
+    let original = fs::read_to_string(&path).unwrap();
+    let corrupted = original.replace("A real session", "A stale title");
+    assert_ne!(corrupted, original);
+    fs::write(&path, &corrupted).unwrap();
+
+    let out = run(&root, &home, &["self-repair"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("[open] digest:"),
+        "a stale digest must be open even with the same row count: {text}"
+    );
+    assert!(
+        !text.contains("[ok]   digest:"),
+        "a stale digest must not be reported as matching: {text}"
+    );
+
+    let out = run(&root, &home, &["self-repair", "--fix"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("[fix]  digest:"), "{text}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+}
+
+#[test]
+fn discovery_counts_indented_findings() {
+    if !optimisemd_core::util::shell_available() {
+        return no_shell("self-repair's discovery check");
+    }
+    let root = temp("discovery-indented");
+    let home = temp("discovery-indented-home");
+    fs::create_dir_all(root.join("docs")).unwrap();
+    script(
+        &root,
+        "scripts/check-discovery-coverage.sh",
+        "#!/bin/sh\nprintf '  SKILL named nowhere an agent reads: browser-use\\n  RUNBOOK not in docs/workflows.md: unifi.md\\n  proof gap: docs/runbooks/x.md\\n'\nexit 1\n",
+    );
+    let out = run(&root, &home, &["self-repair"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains("1 skill(s) named nowhere an agent reads (browser-use)"),
+        "{text}"
+    );
+    assert!(text.contains("1 runbook(s) unlisted"), "{text}");
+    assert!(text.contains("1 without a stated proof"), "{text}");
 }

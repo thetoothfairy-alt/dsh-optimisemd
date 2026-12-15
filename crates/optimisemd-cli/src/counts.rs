@@ -99,11 +99,11 @@ fn store_usage() -> (String, String) {
         return ("?".into(), "?".into());
     };
     let agent = store
-        .usage("agent", "workspace")
+        .usage_track("agent")
         .map(|v| v.to_string())
         .unwrap_or_else(|_| "?".into());
     let user = store
-        .usage("user", "user-global")
+        .usage_track("user")
         .map(|v| v.to_string())
         .unwrap_or_else(|_| "?".into());
     (agent, user)

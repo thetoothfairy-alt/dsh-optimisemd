@@ -2,8 +2,9 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::Serialize;
 use std::path::Path;
 
-/// Caps per track/scope pair, in characters of entry text. The published budgets were user 2000 and
-/// agent 4000; they live in code so a config mistake cannot lift them silently.
+/// Caps for each whole track, in characters of entry text across every scope and location. The
+/// published budgets were user 2000 and agent 4000; they live in code so a config mistake cannot
+/// lift them silently.
 #[derive(Debug, Clone, Copy)]
 pub struct Budgets {
     pub user: usize,
@@ -59,10 +60,9 @@ pub enum StoreError {
     NotFound(String),
     #[error("ambiguous: {0} entries contain the match")]
     Ambiguous(usize),
-    #[error("budget: {track}/{scope} would reach {after} of {cap} characters; consolidate first")]
+    #[error("budget: {track} track would reach {after} of {cap} characters; consolidate first")]
     Budget {
         track: String,
-        scope: String,
         after: usize,
         cap: usize,
     },
@@ -195,6 +195,18 @@ impl Store {
         Ok(())
     }
 
+    /// Characters held by one track, across every scope, workspace and agent. The published cap is
+    /// one budget per track, so every limit and usage report reads this total.
+    pub fn usage_track(&self, track: &str) -> Result<usize, StoreError> {
+        let used: i64 = self.conn.query_row(
+            "select coalesce(sum(length(text)),0) from entries where track=?1",
+            rusqlite::params![track],
+            |r| r.get(0),
+        )?;
+        Ok(used as usize)
+    }
+
+    /// Characters in one track/scope pair, for display only. Caps and writes use `usage_track`.
     pub fn usage(&self, track: &str, scope: &str) -> Result<usize, StoreError> {
         let used: i64 = self.conn.query_row(
             "select coalesce(sum(length(text)),0) from entries where track=?1 and scope=?2",
@@ -294,12 +306,11 @@ impl Store {
         // The cap check and the insert move together: two sessions writing at once must not both
         // pass the check and jointly exceed the budget.
         let tx = Tx::begin(&self.conn)?;
-        let after = self.usage(track, scope)? + text.chars().count();
+        let after = self.usage_track(track)? + text.chars().count();
         let cap = self.cap(track);
         if after > cap {
             return Err(StoreError::Budget {
                 track: track.into(),
-                scope: scope.into(),
                 after,
                 cap,
             });
@@ -323,6 +334,27 @@ impl Store {
     }
 
     pub fn replace(&self, needle: &str, text: &str, session: &str) -> Result<Entry, StoreError> {
+        let text = self.replacement_text(text)?;
+        let matches = self.find_matches(needle)?;
+        self.replace_matches(needle, text, session, matches)
+    }
+
+    /// Replace one match visible to the session that asked. Notes in other workspaces or other
+    /// agents' private layers are neither candidates nor ambiguities.
+    pub fn replace_visible(
+        &self,
+        needle: &str,
+        text: &str,
+        session: &str,
+        workspace_key: &str,
+        agent_key: &str,
+    ) -> Result<Entry, StoreError> {
+        let text = self.replacement_text(text)?;
+        let matches = self.visible_matches(needle, workspace_key, agent_key)?;
+        self.replace_matches(needle, text, session, matches)
+    }
+
+    fn replacement_text<'a>(&self, text: &'a str) -> Result<&'a str, StoreError> {
         let text = text.trim();
         if text.is_empty() {
             return Err(StoreError::Invalid("text is empty".into()));
@@ -332,7 +364,16 @@ impl Store {
                 "entry text must be one line — no newline".into(),
             ));
         }
-        let matches = self.find_matches(needle)?;
+        Ok(text)
+    }
+
+    fn replace_matches(
+        &self,
+        needle: &str,
+        text: &str,
+        session: &str,
+        matches: Vec<Entry>,
+    ) -> Result<Entry, StoreError> {
         if matches.is_empty() {
             return Err(StoreError::NotFound(needle.into()));
         }
@@ -342,11 +383,10 @@ impl Store {
         let old = matches.into_iter().next().expect("one match");
         let tx = Tx::begin(&self.conn)?;
         let delta = text.chars().count() as isize - old.text.chars().count() as isize;
-        let after = (self.usage(&old.track, &old.scope)? as isize + delta).max(0) as usize;
+        let after = (self.usage_track(&old.track)? as isize + delta).max(0) as usize;
         if after > self.cap(&old.track) {
             return Err(StoreError::Budget {
                 track: old.track.clone(),
-                scope: old.scope.clone(),
                 after,
                 cap: self.cap(&old.track),
             });
@@ -372,6 +412,40 @@ impl Store {
 
     pub fn remove(&self, needle: &str, session: &str) -> Result<Entry, StoreError> {
         let matches = self.find_matches(needle)?;
+        self.remove_matches(needle, session, matches)
+    }
+
+    /// Remove one match visible to the session that asked; hidden notes never make it ambiguous.
+    pub fn remove_visible(
+        &self,
+        needle: &str,
+        session: &str,
+        workspace_key: &str,
+        agent_key: &str,
+    ) -> Result<Entry, StoreError> {
+        let matches = self.visible_matches(needle, workspace_key, agent_key)?;
+        self.remove_matches(needle, session, matches)
+    }
+
+    fn visible_matches(
+        &self,
+        needle: &str,
+        workspace_key: &str,
+        agent_key: &str,
+    ) -> Result<Vec<Entry>, StoreError> {
+        Ok(self
+            .find_matches(needle)?
+            .into_iter()
+            .filter(|e| crate::snapshot::entry_is_visible(e, workspace_key, agent_key))
+            .collect())
+    }
+
+    fn remove_matches(
+        &self,
+        needle: &str,
+        session: &str,
+        matches: Vec<Entry>,
+    ) -> Result<Entry, StoreError> {
         if matches.is_empty() {
             return Err(StoreError::NotFound(needle.into()));
         }
@@ -433,6 +507,29 @@ impl Store {
         Ok(hits)
     }
 
+    /// Search only the notes this session can see: global user preferences, its workspace's notes,
+    /// and the shared or its own agent layer.
+    pub fn query_visible(
+        &self,
+        pattern: &str,
+        limit: usize,
+        session: &str,
+        workspace_key: &str,
+        agent_key: &str,
+    ) -> Result<Vec<Entry>, StoreError> {
+        let needle = pattern.to_lowercase();
+        let mut hits: Vec<Entry> = self
+            .list_entries()?
+            .into_iter()
+            .filter(|e| crate::snapshot::entry_is_visible(e, workspace_key, agent_key))
+            .filter(|e| e.text.to_lowercase().contains(&needle))
+            .collect();
+        hits.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+        hits.truncate(limit.max(1));
+        self.audit("recalled", "", "", "", "", "ok", "query", session)?;
+        Ok(hits)
+    }
+
     /// A consistent copy of the live database (VACUUM INTO replays the WAL), the merge's safety net.
     pub fn backup_to(&self, dest: &Path) -> Result<(), StoreError> {
         let dest = dest.display().to_string();
@@ -441,8 +538,10 @@ impl Store {
         Ok(())
     }
 
-    /// Consolidate several entries into one (the old maintenance script's `merge`): every match must name exactly one
-    /// entry, the survivors are deleted, the replacement is inserted, and the audit records the whole move.
+    /// Consolidate several entries into one (the old maintenance script's `merge`): every match must
+    /// name exactly one entry, the survivors are deleted, the replacement is inserted, and the audit
+    /// records the whole move. The replacement keeps a location the victims share; call `merge_at`
+    /// to choose one explicitly when they differ.
     pub fn merge(
         &self,
         matches: &[String],
@@ -451,6 +550,21 @@ impl Store {
         text: &str,
         tags: &[String],
         source: &str,
+    ) -> Result<String, StoreError> {
+        self.merge_at(matches, track, scope, text, tags, source, None, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn merge_at(
+        &self,
+        matches: &[String],
+        track: &str,
+        scope: &str,
+        text: &str,
+        tags: &[String],
+        source: &str,
+        workspace: Option<&str>,
+        agent: Option<&str>,
     ) -> Result<String, StoreError> {
         if matches.is_empty() {
             return Err(StoreError::Invalid(
@@ -469,18 +583,22 @@ impl Store {
             ));
         }
         let all = self.list_entries()?;
-        let mut victims = Vec::new();
+        let mut victims: Vec<&Entry> = Vec::new();
         for m in matches {
-            // Match only inside the destination track/scope, as the old maintenance merge did.
+            // Match only inside the destination track/scope and, when one was given, destination
+            // location. A visible merge must not consume a note in another workspace or layer.
             let hits: Vec<&Entry> = all
                 .iter()
-                .filter(|e| e.track == track && e.scope == scope && e.text.contains(m.as_str()))
+                .filter(|e| e.track == track && e.scope == scope)
+                .filter(|e| workspace.is_none_or(|w| e.workspace_key == w))
+                .filter(|e| agent.is_none_or(|a| e.agent_key == a))
+                .filter(|e| e.text.contains(m.as_str()))
                 .collect();
             match hits.len() {
                 0 => return Err(StoreError::NotFound(m.clone())),
                 1 => {
                     let hit = hits[0];
-                    if victims.iter().any(|v: &&Entry| v.id == hit.id) {
+                    if victims.iter().any(|v| v.id == hit.id) {
                         return Err(StoreError::Invalid(format!(
                             "{m:?} resolves to the same entry as another match"
                         )));
@@ -490,20 +608,49 @@ impl Store {
                 n => return Err(StoreError::Ambiguous(n)),
             }
         }
-        // A consolidation replaces its victims: the budget is what the pair ends up holding, not
-        // what it holds plus the whole new text. The check and the writes move in ONE transaction —
-        // the usage is read after BEGIN IMMEDIATE, so a concurrent writer cannot slip past the cap
-        // between the check and the deletes (v0.4.9; add and replace already worked this way).
+        let same_workspace = victims
+            .iter()
+            .all(|v| v.workspace_key == victims[0].workspace_key);
+        let same_agent = victims.iter().all(|v| v.agent_key == victims[0].agent_key);
+        let destination_workspace =
+            match workspace {
+                Some(w) => w.to_string(),
+                None if same_workspace => victims[0].workspace_key.clone(),
+                // Workspace is irrelevant to a global user preference and to a user's private layer.
+                None if track == "user" || scope == "user-global" => String::new(),
+                None => return Err(StoreError::Invalid(
+                    "merge spans different workspaces; pass --workspace to choose the destination"
+                        .into(),
+                )),
+            };
+        if scope == "workspace" && destination_workspace.is_empty() {
+            return Err(StoreError::Invalid(
+                "a workspace-scoped merge needs a destination workspace; pass --workspace".into(),
+            ));
+        }
+        let destination_agent =
+            match agent {
+                Some(a) => a.to_string(),
+                None if same_agent => victims[0].agent_key.clone(),
+                None if track == "user" => String::new(),
+                None => return Err(StoreError::Invalid(
+                    "merge spans different agent layers; pass --agent to choose the destination"
+                        .into(),
+                )),
+            };
+        // A consolidation replaces its victims: the budget is what the whole track ends up holding,
+        // not what it holds plus the whole new text. The check and the writes move in ONE
+        // transaction — the usage is read after BEGIN IMMEDIATE, so a concurrent writer cannot slip
+        // past the cap between the check and the deletes (v0.4.9).
         let victims_chars: usize = victims.iter().map(|v| v.text.chars().count()).sum();
         let id = uuid::Uuid::new_v4().to_string();
         let tags_json = serde_json::to_string(tags).unwrap_or_else(|_| "[]".into());
         let tx = Tx::begin(&self.conn)?;
-        let after = self.usage(track, scope)? - victims_chars + text.chars().count();
+        let after = self.usage_track(track)?.saturating_sub(victims_chars) + text.chars().count();
         let cap = self.cap(track);
         if after > cap {
             return Err(StoreError::Budget {
                 track: track.into(),
-                scope: scope.into(),
                 after,
                 cap,
             });
@@ -523,8 +670,18 @@ impl Store {
             )?;
         }
         self.conn.execute(
-            "insert into entries (id,track,scope,workspace_key,agent_key,text,tags,source,created_at) values (?1,?2,?3,'','',?4,?5,?6,?7)",
-            rusqlite::params![id, track, scope, text, tags_json, source, Self::now_ms()],
+            "insert into entries (id,track,scope,workspace_key,agent_key,text,tags,source,created_at) values (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            rusqlite::params![
+                id,
+                track,
+                scope,
+                destination_workspace,
+                destination_agent,
+                text,
+                tags_json,
+                source,
+                Self::now_ms()
+            ],
         )?;
         self.audit(
             "consolidate",
@@ -588,7 +745,7 @@ impl Store {
             }
             // The caps hold at import too: a legacy entry that would blow the budget is skipped and
             // audited as such, never silently loaded past the store's own limits.
-            let after = self.usage(&e.track, &e.scope)? + e.text.chars().count();
+            let after = self.usage_track(&e.track)? + e.text.chars().count();
             if after > self.cap(&e.track) {
                 self.audit(
                     "import",
@@ -663,7 +820,7 @@ mod tests {
                 "A fact that mentions Prefer.",
                 &[],
                 "test",
-                "",
+                "ws",
                 "",
                 "",
             )
@@ -690,13 +847,15 @@ mod tests {
         assert!(texts.contains(&"A fact that mentions Prefer.".to_string()));
         // "Prefer" now matches one user row and the agent row — but only the user row is in scope
         store
-            .merge(
+            .merge_at(
                 &["Prefer".into()],
                 "agent",
                 "workspace",
                 "A fact.",
                 &[],
                 "test",
+                Some("ws"),
+                None,
             )
             .unwrap();
         let texts: Vec<String> = store
@@ -985,6 +1144,356 @@ mod hardening_tests {
         );
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&src_dir);
+    }
+
+    #[test]
+    fn visible_query_ignores_notes_from_another_workspace_or_agent() {
+        let (dir, store) = fresh("visible-query");
+        let add = |track: &str, scope: &str, text: &str, ws: &str, agent: &str| {
+            store
+                .add(track, scope, text, &[], "test", ws, agent, "")
+                .unwrap();
+        };
+        add("user", "user-global", "visible shared user", "ws-a", "");
+        add("user", "user-global", "visible other user", "ws-b", "");
+        add("user", "workspace", "visible private user", "ws-a", "");
+        add(
+            "user",
+            "workspace",
+            "visible user with other agent",
+            "ws-a",
+            "other",
+        );
+        add("agent", "workspace", "visible shared agent", "ws-a", "");
+        add(
+            "agent",
+            "workspace",
+            "visible preset agent",
+            "ws-a",
+            "preset",
+        );
+        add(
+            "agent",
+            "user-global",
+            "visible global shared agent",
+            "ws-b",
+            "",
+        );
+        add(
+            "agent",
+            "user-global",
+            "visible global preset agent",
+            "ws-b",
+            "preset",
+        );
+        add("user", "workspace", "hidden private user", "ws-b", "");
+        add("agent", "workspace", "hidden shared agent", "ws-b", "");
+        add("agent", "workspace", "hidden other agent", "ws-a", "other");
+        add(
+            "agent",
+            "user-global",
+            "hidden global other agent",
+            "ws-b",
+            "other",
+        );
+
+        let hits = store
+            .query_visible("visible", 50, "s1", "ws-a", "preset")
+            .unwrap();
+        let mut texts: Vec<&str> = hits.iter().map(|e| e.text.as_str()).collect();
+        texts.sort();
+        assert_eq!(
+            texts,
+            vec![
+                "visible global preset agent",
+                "visible global shared agent",
+                "visible other user",
+                "visible preset agent",
+                "visible private user",
+                "visible shared agent",
+                "visible shared user",
+                "visible user with other agent",
+            ]
+        );
+        assert!(store
+            .query_visible("hidden", 50, "s1", "ws-a", "preset")
+            .unwrap()
+            .is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scoped_replace_and_remove_cannot_touch_hidden_notes() {
+        let (dir, store) = fresh("visible-mutate");
+        store
+            .add(
+                "user",
+                "workspace",
+                "visible private user",
+                &[],
+                "test",
+                "ws-a",
+                "",
+                "",
+            )
+            .unwrap();
+        store
+            .add(
+                "user",
+                "workspace",
+                "hidden private user",
+                &[],
+                "test",
+                "ws-b",
+                "",
+                "",
+            )
+            .unwrap();
+        // A hidden hit with the same words must not make the visible hit ambiguous.
+        store
+            .add(
+                "user",
+                "workspace",
+                "hidden duplicate visible private user",
+                &[],
+                "test",
+                "ws-b",
+                "",
+                "",
+            )
+            .unwrap();
+
+        let changed = store
+            .replace_visible(
+                "visible private user",
+                "updated visible user",
+                "s1",
+                "ws-a",
+                "",
+            )
+            .unwrap();
+        assert_eq!(changed.text, "updated visible user");
+        let all = store.list_entries().unwrap();
+        assert_eq!(
+            all.iter()
+                .filter(|e| e.text == "updated visible user")
+                .count(),
+            1
+        );
+        assert_eq!(
+            all.iter()
+                .filter(|e| e.text == "hidden private user")
+                .count(),
+            1
+        );
+        assert_eq!(
+            all.iter()
+                .filter(|e| e.text == "hidden duplicate visible private user")
+                .count(),
+            1
+        );
+
+        assert!(matches!(
+            store.remove_visible("hidden private user", "s1", "ws-a", ""),
+            Err(StoreError::NotFound(_))
+        ));
+        assert!(matches!(
+            store.replace_visible(
+                "hidden duplicate visible private user",
+                "no",
+                "s1",
+                "ws-a",
+                ""
+            ),
+            Err(StoreError::NotFound(_))
+        ));
+        assert_eq!(store.list_entries().unwrap().len(), 3);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_keeps_the_location_the_visible_notes_shared() {
+        let (dir, store) = fresh("merge-location");
+        store
+            .add(
+                "agent",
+                "workspace",
+                "alpha one",
+                &[],
+                "test",
+                "ws-a",
+                "preset",
+                "",
+            )
+            .unwrap();
+        store
+            .add(
+                "agent",
+                "workspace",
+                "alpha two",
+                &[],
+                "test",
+                "ws-a",
+                "preset",
+                "",
+            )
+            .unwrap();
+        let id = store
+            .merge(
+                &["alpha one".into(), "alpha two".into()],
+                "agent",
+                "workspace",
+                "combined alpha",
+                &[],
+                "test",
+            )
+            .unwrap();
+        let merged = store.get(&id).unwrap().unwrap();
+        assert_eq!(merged.workspace_key, "ws-a");
+        assert_eq!(merged.agent_key, "preset");
+        let hidden = store
+            .snapshot("ws-b", "preset")
+            .unwrap()
+            .contains("combined alpha");
+        assert!(!hidden, "the merged note vanished from its own workspace");
+        assert!(store
+            .snapshot("ws-a", "preset")
+            .unwrap()
+            .contains("combined alpha"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn budgets_are_one_total_for_the_whole_track() {
+        let (dir, store) = fresh("track-budget");
+        store
+            .add(
+                "user",
+                "workspace",
+                &"A".repeat(1100),
+                &[],
+                "test",
+                "ws-a",
+                "",
+                "",
+            )
+            .unwrap();
+        let err = store
+            .add(
+                "user",
+                "user-global",
+                &"B".repeat(1100),
+                &[],
+                "test",
+                "ws-a",
+                "",
+                "",
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                StoreError::Budget {
+                    after: 2200,
+                    cap: 2000,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+
+        let (dir2, store2) = fresh("track-budget-agent");
+        store2
+            .add(
+                "agent",
+                "workspace",
+                &"C".repeat(2100),
+                &[],
+                "test",
+                "ws-a",
+                "",
+                "",
+            )
+            .unwrap();
+        let err = store2
+            .add(
+                "agent",
+                "user-global",
+                &"D".repeat(2000),
+                &[],
+                "test",
+                "ws-a",
+                "",
+                "",
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                StoreError::Budget {
+                    after: 4100,
+                    cap: 4000,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn an_over_cap_store_loads_only_its_newest_notes() {
+        let dir = std::env::temp_dir().join(format!(
+            "optimisemd-hard-legacy-load-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("m.db");
+        // The old accounting enforced the cap per scope, so a user track could hold 3000 chars.
+        let legacy = Store::open(
+            &path,
+            Budgets {
+                user: 4000,
+                agent: 8000,
+            },
+        )
+        .unwrap();
+        let old = format!("OLD {}", "A".repeat(1496));
+        let new = format!("NEW {}", "B".repeat(1496));
+        legacy
+            .add("user", "user-global", &old, &[], "test", "ws-a", "", "")
+            .unwrap();
+        legacy
+            .add("user", "workspace", &new, &[], "test", "ws-a", "", "")
+            .unwrap();
+        legacy
+            .conn
+            .execute(
+                "update entries set created_at = case when text like 'OLD %' then 1000 else 2000 end",
+                [],
+            )
+            .unwrap();
+        drop(legacy);
+
+        let store = Store::open(&path, Budgets::default()).unwrap();
+        let snap = store.snapshot("ws-a", "").unwrap();
+        assert!(
+            snap.contains("Tier-0 memory — user 3000/2000 · agent 0/4000"),
+            "{snap}"
+        );
+        assert!(snap.contains(&new), "{snap}");
+        assert!(!snap.contains(&old), "{snap}");
+        assert!(
+            !snap.contains("[user/user-global]"),
+            "the oldest note should not be loaded: {snap}"
+        );
+        assert_eq!(
+            store.list_entries().unwrap().len(),
+            2,
+            "trimming the loaded set must not delete stored notes"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 

@@ -132,17 +132,25 @@ impl MemoryStore {
         needle: String,
         text: String,
         session: String,
+        workspace_key: String,
+        agent_key: String,
     ) -> napi::Result<NativeEntry> {
         self.inner
-            .replace(&needle, &text, &session)
+            .replace_visible(&needle, &text, &session, &workspace_key, &agent_key)
             .map(Into::into)
             .map_err(fail)
     }
 
     #[napi]
-    pub fn remove(&self, needle: String, session: String) -> napi::Result<NativeEntry> {
+    pub fn remove(
+        &self,
+        needle: String,
+        session: String,
+        workspace_key: String,
+        agent_key: String,
+    ) -> napi::Result<NativeEntry> {
         self.inner
-            .remove(&needle, &session)
+            .remove_visible(&needle, &session, &workspace_key, &agent_key)
             .map(Into::into)
             .map_err(fail)
     }
@@ -153,10 +161,18 @@ impl MemoryStore {
         pattern: String,
         limit: u32,
         session: String,
+        workspace_key: String,
+        agent_key: String,
     ) -> napi::Result<Vec<NativeEntry>> {
         Ok(self
             .inner
-            .query(&pattern, limit as usize, &session)
+            .query_visible(
+                &pattern,
+                limit as usize,
+                &session,
+                &workspace_key,
+                &agent_key,
+            )
             .map_err(fail)?
             .into_iter()
             .map(Into::into)
@@ -166,9 +182,9 @@ impl MemoryStore {
     #[napi]
     pub fn usage(&self) -> napi::Result<Usage> {
         Ok(Usage {
-            user_used: self.inner.usage("user", "user-global").map_err(fail)? as u32,
+            user_used: self.inner.usage_track("user").map_err(fail)? as u32,
             user_cap: self.inner.cap("user") as u32,
-            agent_used: self.inner.usage("agent", "workspace").map_err(fail)? as u32,
+            agent_used: self.inner.usage_track("agent").map_err(fail)? as u32,
             agent_cap: self.inner.cap("agent") as u32,
         })
     }

@@ -845,3 +845,66 @@ fn session_commits_still_counts_a_harness_session_missing_from_the_index() {
         "{report}"
     );
 }
+
+#[test]
+fn digest_keeps_a_newline_in_a_title_from_injecting_a_row() {
+    let root = temp("digest-title-newline");
+    fs::create_dir_all(root.join("docs")).unwrap();
+    let home = temp("digest-title-newline-home");
+    transcript(
+        &home
+            .join("sessions")
+            .join(ws_key(&root))
+            .join("session-abc"),
+        "{\"createdAt\":1794796632985,\"type\":\"request/header\"}\n\
+         {\"type\":\"session/title\",\"data\":{\"title\":\"A title\\n- **fake row\"}}\n",
+    );
+    let out = run(&root, &home, &["session-digest"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let digest = fs::read_to_string(root.join("memory/logs/session-digest.md")).unwrap();
+    let rows = digest.lines().filter(|l| l.starts_with("- **")).count();
+    assert_eq!(rows, 1, "a newline in a title must not add a row: {digest}");
+    assert!(digest.contains("A title - **fake row"), "{digest}");
+    assert!(
+        !digest.lines().any(|l| l.starts_with("- **fake row")),
+        "{digest}"
+    );
+}
+
+#[test]
+fn digest_dates_do_not_depend_on_a_date_command() {
+    let root = temp("digest-no-date");
+    fs::create_dir_all(root.join("docs")).unwrap();
+    let home = temp("digest-no-date-home");
+    transcript(
+        &home
+            .join("sessions")
+            .join(ws_key(&root))
+            .join("session-abc"),
+        "{\"createdAt\":1794796632985,\"type\":\"request/header\"}\n\
+         {\"type\":\"session/title\",\"data\":{\"title\":\"A dated session\"}}\n",
+    );
+    let empty_path = temp("digest-empty-path");
+    let out = Command::new(env!("CARGO_BIN_EXE_dsh-optimisemd"))
+        .args(["session-digest"])
+        .current_dir(&root)
+        .env("DSH_HOME", &home)
+        .env("PATH", &empty_path)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let digest = fs::read_to_string(root.join("memory/logs/session-digest.md")).unwrap();
+    let when = optimisemd_core::local_datetime(1794796632);
+    assert!(
+        digest.contains(&when),
+        "the digest must date the row as {when:?}: {digest}"
+    );
+}

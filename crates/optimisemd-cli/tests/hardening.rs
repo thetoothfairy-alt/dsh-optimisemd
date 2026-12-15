@@ -55,6 +55,12 @@ fn run(root: &Path, home: &Path, args: &[&str]) -> std::process::Output {
         .unwrap()
 }
 
+fn store_at(home: &Path) -> optimisemd_core::Store {
+    let path = home.join("dsh-optimisemd/memory.db");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    optimisemd_core::Store::open(&path, Default::default()).unwrap()
+}
+
 // The finder stub is a bash script the binary executes directly: a unix contract.
 #[test]
 fn find_does_not_hijack_a_question_that_starts_with_index() {
@@ -494,6 +500,276 @@ fn graph_sync_never_fails_the_command_when_the_map_does() {
     );
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(said.contains("no scripts/graphify.sh here"), "{said}");
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn tier0_add_defaults_to_the_workspace_that_runs_it() {
+    let root = temp("tier0-add-ws");
+    let home = temp("tier0-add-ws-home");
+    let out = run(
+        &root,
+        &home,
+        &[
+            "tier0",
+            "add",
+            "--text",
+            "a note from this workspace",
+            "--source",
+            "test",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let store = store_at(&home);
+    let entries = store.list_entries().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].workspace_key, root.to_string_lossy());
+    assert!(store
+        .snapshot(&root.to_string_lossy(), "")
+        .unwrap()
+        .contains("a note from this workspace"));
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn tier0_merge_keeps_the_location_its_visible_notes_shared() {
+    let root = temp("tier0-merge-location");
+    let home = temp("tier0-merge-location-home");
+    let ws = root.to_string_lossy().to_string();
+    {
+        let store = store_at(&home);
+        store
+            .add(
+                "agent",
+                "workspace",
+                "alpha one",
+                &[],
+                "test",
+                &ws,
+                "preset",
+                "",
+            )
+            .unwrap();
+        store
+            .add(
+                "agent",
+                "workspace",
+                "alpha two",
+                &[],
+                "test",
+                &ws,
+                "preset",
+                "",
+            )
+            .unwrap();
+    }
+    let out = run(
+        &root,
+        &home,
+        &[
+            "tier0",
+            "merge",
+            "--track",
+            "agent",
+            "--scope",
+            "workspace",
+            "--match",
+            "alpha one",
+            "--match",
+            "alpha two",
+            "--text",
+            "combined alpha",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let store = store_at(&home);
+    let entries = store.list_entries().unwrap();
+    let merged = entries
+        .iter()
+        .find(|e| e.text == "combined alpha")
+        .expect("the merged note exists");
+    assert_eq!(merged.workspace_key, ws);
+    assert_eq!(merged.agent_key, "preset");
+    assert!(store
+        .snapshot(&ws, "preset")
+        .unwrap()
+        .contains("combined alpha"));
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn tier0_merge_refuses_mixed_locations_without_a_destination() {
+    let root = temp("tier0-merge-mixed");
+    let home = temp("tier0-merge-mixed-home");
+    let ws_a = root.join("a").to_string_lossy().to_string();
+    let ws_b = root.join("b").to_string_lossy().to_string();
+    {
+        let store = store_at(&home);
+        store
+            .add(
+                "agent",
+                "workspace",
+                "unique one",
+                &[],
+                "test",
+                &ws_a,
+                "preset",
+                "",
+            )
+            .unwrap();
+        store
+            .add(
+                "agent",
+                "workspace",
+                "unique two",
+                &[],
+                "test",
+                &ws_b,
+                "preset",
+                "",
+            )
+            .unwrap();
+    }
+    let out = run(
+        &root,
+        &home,
+        &[
+            "tier0",
+            "merge",
+            "--track",
+            "agent",
+            "--scope",
+            "workspace",
+            "--match",
+            "unique one",
+            "--match",
+            "unique two",
+            "--text",
+            "combined",
+        ],
+    );
+    assert!(
+        !out.status.success(),
+        "a merge across different workspaces must be refused"
+    );
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(said.contains("workspace"), "{said}");
+    let store = store_at(&home);
+    let entries = store.list_entries().unwrap();
+    assert_eq!(entries.len(), 2, "a refused merge changes nothing");
+    assert!(!entries.iter().any(|e| e.text == "combined"));
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn tier0_merge_honours_an_explicit_destination() {
+    let root = temp("tier0-merge-destination");
+    let home = temp("tier0-merge-destination-home");
+    let ws_a = root.join("a").to_string_lossy().to_string();
+    let ws_b = root.join("b").to_string_lossy().to_string();
+    {
+        let store = store_at(&home);
+        store
+            .add(
+                "agent",
+                "workspace",
+                "target one",
+                &[],
+                "test",
+                &ws_a,
+                "preset",
+                "",
+            )
+            .unwrap();
+        store
+            .add(
+                "agent",
+                "workspace",
+                "target two",
+                &[],
+                "test",
+                &ws_a,
+                "preset",
+                "",
+            )
+            .unwrap();
+        store
+            .add(
+                "agent",
+                "workspace",
+                "target one other",
+                &[],
+                "test",
+                &ws_b,
+                "preset",
+                "",
+            )
+            .unwrap();
+        store
+            .add(
+                "agent",
+                "workspace",
+                "target two other",
+                &[],
+                "test",
+                &ws_b,
+                "preset",
+                "",
+            )
+            .unwrap();
+    }
+    let out = run(
+        &root,
+        &home,
+        &[
+            "tier0",
+            "merge",
+            "--track",
+            "agent",
+            "--scope",
+            "workspace",
+            "--workspace",
+            &ws_a,
+            "--agent",
+            "preset",
+            "--match",
+            "target one",
+            "--match",
+            "target two",
+            "--text",
+            "combined",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let store = store_at(&home);
+    let entries = store.list_entries().unwrap();
+    let merged = entries
+        .iter()
+        .find(|e| e.text == "combined")
+        .expect("the merged note exists");
+    assert_eq!(merged.workspace_key, ws_a);
+    assert_eq!(merged.agent_key, "preset");
+    assert!(entries.iter().any(|e| e.text == "target one other"));
     let _ = fs::remove_dir_all(&root);
     let _ = fs::remove_dir_all(&home);
 }

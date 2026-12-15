@@ -3,6 +3,15 @@ use crate::store::{Budgets, Entry};
 /// A session sees: `user-global` everywhere (the owner's preferences), and the agent layer of its
 /// own preset plus the shared one. A session WITHOUT a preset (empty key) sees the shared layer
 /// only — before v0.4.8 it saw every preset's private entries, which was a leak, not a contract.
+pub fn entry_is_visible(e: &Entry, workspace_key: &str, agent_key: &str) -> bool {
+    let scope_ok =
+        e.scope == "user-global" || (e.scope == "workspace" && e.workspace_key == workspace_key);
+    let layer_ok = e.track == "user"
+        || e.agent_key.is_empty()
+        || (!agent_key.is_empty() && e.agent_key == agent_key);
+    scope_ok && layer_ok
+}
+
 pub fn visible_entries<'a>(
     entries: &'a [Entry],
     workspace_key: &str,
@@ -10,14 +19,7 @@ pub fn visible_entries<'a>(
 ) -> Vec<&'a Entry> {
     entries
         .iter()
-        .filter(|e| {
-            let scope_ok = e.scope == "user-global"
-                || (e.scope == "workspace" && e.workspace_key == workspace_key);
-            let layer_ok = e.track == "user"
-                || e.agent_key.is_empty()
-                || (!agent_key.is_empty() && e.agent_key == agent_key);
-            scope_ok && layer_ok
-        })
+        .filter(|e| entry_is_visible(e, workspace_key, agent_key))
         .collect()
 }
 
@@ -30,13 +32,46 @@ pub fn render_snapshot(
     agent_key: &str,
 ) -> String {
     let visible = visible_entries(entries, workspace_key, agent_key);
+    // A store written before whole-track accounting can already exceed its cap. Load the newest
+    // notes that fit and leave the older ones stored, so the session stays within the published
+    // limit without deleting anything. Under the current write rule every visible note fits.
+    let mut loaded: Vec<&Entry> = Vec::new();
+    let mut tracks: Vec<&str> = visible.iter().map(|e| e.track.as_str()).collect();
+    tracks.sort_unstable();
+    tracks.dedup();
+    for track in tracks {
+        let cap = match track {
+            "user" => budgets.user,
+            "agent" => budgets.agent,
+            _ => usize::MAX,
+        };
+        let mut track_entries: Vec<&Entry> = visible
+            .iter()
+            .copied()
+            .filter(|e| e.track == track)
+            .collect();
+        track_entries.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        let mut used = 0;
+        for e in track_entries {
+            let len = e.text.chars().count();
+            if used + len > cap {
+                break;
+            }
+            used += len;
+            loaded.push(e);
+        }
+    }
     // The two canonical pairs first, then any pair the store actually holds: before v0.4.8 the
     // other two combinations were stored, spent budget, and rendered for no one.
     let mut groups: Vec<(&str, &str, Vec<&Entry>)> = vec![
         ("user", "user-global", vec![]),
         ("agent", "workspace", vec![]),
     ];
-    for e in &visible {
+    for e in &loaded {
         match groups
             .iter_mut()
             .find(|(t, s, _)| *t == e.track && *s == e.scope)
@@ -52,24 +87,21 @@ pub fn render_snapshot(
                 .then_with(|| a.id.cmp(&b.id))
         });
     }
-    let used = |track: &str, scope: &str| -> usize {
-        visible
+    let used_track = |track: &str| -> usize {
+        entries
             .iter()
-            .filter(|e| e.track == track && e.scope == scope)
+            .filter(|e| e.track == track)
             .map(|e| e.text.chars().count())
             .sum()
     };
     let mut out = String::new();
-    let mut heads: Vec<String> = Vec::new();
-    for (track, scope, _) in &groups {
-        let cap = if *track == "user" {
-            budgets.user
-        } else {
-            budgets.agent
-        };
-        heads.push(format!("{track}/{scope} {}/{}", used(track, scope), cap));
-    }
-    out.push_str(&format!("Tier-0 memory — {}\n", heads.join(" · ")));
+    out.push_str(&format!(
+        "Tier-0 memory — user {}/{} · agent {}/{}\n",
+        used_track("user"),
+        budgets.user,
+        used_track("agent"),
+        budgets.agent
+    ));
     let mut wrote_any = false;
     for (track, scope, list) in &groups {
         if list.is_empty() {
@@ -149,13 +181,29 @@ mod tests {
             entry("2", "agent", "workspace", "the pointer", "ws", ""),
         ];
         let text = render_snapshot(&entries, &Budgets::default(), "ws", "");
-        assert!(text.contains("user/user-global 13/2000"), "{text}");
+        assert!(
+            text.contains("Tier-0 memory — user 13/2000 · agent 11/4000"),
+            "{text}"
+        );
         assert!(
             text.contains("[user/user-global]\n- keep it plain"),
             "{text}"
         );
         assert!(text.contains("[agent/workspace]\n- the pointer"), "{text}");
-        assert!(text.contains("agent/workspace 11/4000"), "{text}");
+    }
+
+    #[test]
+    fn budget_header_counts_every_scope_even_when_the_entries_are_hidden() {
+        let entries = vec![
+            entry("1", "user", "user-global", "keep it plain", "ws-a", ""),
+            entry("2", "user", "workspace", "hidden", "ws-b", ""),
+            entry("3", "agent", "workspace", "the pointer", "ws-a", ""),
+        ];
+        let text = render_snapshot(&entries, &Budgets::default(), "ws-a", "");
+        assert!(
+            text.contains("Tier-0 memory — user 19/2000 · agent 11/4000"),
+            "{text}"
+        );
     }
 
     #[test]
