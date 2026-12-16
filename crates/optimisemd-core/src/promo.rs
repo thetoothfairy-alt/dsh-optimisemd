@@ -1,9 +1,11 @@
 //! Promotion and demotion, ported from the workspace's shell tool with its guards intact.
 //!
-//! DEMOTE (the only automatic direction): a row whose date is older than the window, whose pointer is a
-//! `docs/memory-details/` part, and which is not in a protected section, moves into that part under a dated heading.
-//! Nothing is deleted; the index and the part both change and the caller keeps a backup.
-//! PROMOTE is reported, never applied: a part section whose words are active in the daily logs but absent from the index.
+//! DEMOTE: a row whose date is older than the window, whose pointer is a `docs/memory-details/` part,
+//! and which is not in a protected section, moves into that part under a dated heading. Nothing is
+//! deleted; the index and the part both change and the caller keeps a backup.
+//! PROMOTE: a part section whose words are active in the daily logs but absent from the index gets its
+//! `| §slug | part |` row in the index's detail table. The section's own text is not copied into the
+//! index, and no fact row is invented.
 
 use crate::repo::RepoError;
 use serde::Serialize;
@@ -11,6 +13,7 @@ use std::fs;
 use std::path::PathBuf;
 
 pub const PROTECTED: [&str; 3] = ["Read these first", "Owner preferences", "Landmines"];
+pub const DETAIL_HEADING: &str = "## Detail sections — the long entries";
 pub const DEMOTED_HEADING: &str = "## Demoted from the index (dated)";
 pub const DEMOTED_PARAGRAPH: &str = "Facts that stopped being used often enough to earn a line in `MEMORY.md`. The row was moved, not\nremoved: the statement is kept verbatim, with the date it left the index.";
 
@@ -71,6 +74,66 @@ pub fn day_number(date: &str) -> Option<i64> {
 /// which dated a demotion a day off near midnight).
 pub fn today_local() -> String {
     crate::util::today_local()
+}
+
+fn detail_line_text(line: &str) -> &str {
+    let text = line.strip_suffix('\n').unwrap_or(line);
+    text.strip_suffix('\r').unwrap_or(text)
+}
+
+fn detail_heading(line: &str) -> Option<(usize, &str)> {
+    let text = detail_line_text(line).trim_start();
+    let hashes = text.chars().take_while(|c| *c == '#').count();
+    if hashes == 0 || hashes > 6 || !text[hashes..].starts_with(' ') {
+        return None;
+    }
+    Some((hashes, text[hashes..].trim()))
+}
+
+fn detail_cells(line: &str) -> Option<Vec<&str>> {
+    let text = detail_line_text(line).trim();
+    let text = text.strip_prefix('|')?.strip_suffix('|')?;
+    Some(text.split('|').map(str::trim).collect())
+}
+
+fn valid_detail_slug(slug: &str) -> bool {
+    !slug.is_empty()
+        && slug
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+fn valid_detail_part(part: &str) -> bool {
+    part.strip_suffix(".md").is_some_and(|stem| {
+        !stem.is_empty()
+            && !stem.contains("..")
+            && stem
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    })
+}
+
+fn valid_detail_pointer(pointer: &str) -> bool {
+    let pointer = pointer.trim_matches('`').trim();
+    pointer.ends_with(".md")
+        && !pointer.starts_with('/')
+        && !pointer.contains('\\')
+        && !pointer.contains("..")
+}
+
+fn separator_cell(cell: &str) -> bool {
+    let cell = cell.strip_prefix(':').unwrap_or(cell);
+    let cell = cell.strip_suffix(':').unwrap_or(cell);
+    !cell.is_empty() && cell.chars().all(|c| c == '-')
+}
+
+fn detail_table_block(rows: &[(String, String)], nl: &str) -> String {
+    let mut out = format!("| § | File |{nl}|---|---|{nl}");
+    for (slug, pointer) in rows {
+        out.push_str(&format!("| §{slug} | `{pointer}` |"));
+        out.push_str(nl);
+    }
+    out
 }
 
 fn parse_row(line: &str, section: &str) -> Option<Row> {
@@ -154,7 +217,7 @@ impl Promoter {
             })
             .cloned()
             .collect();
-        let mut promote = Vec::new();
+        let mut promote: Vec<PromoteCandidate> = Vec::new();
         if let Ok(entries) = fs::read_dir(self.root.join("docs/memory-details")) {
             for e in entries.flatten() {
                 let path = e.path();
@@ -170,6 +233,12 @@ impl Promoter {
                     // indexes the bare slug, and its words are the subject's: strip the description from both.
                     let full = slug.trim().to_string();
                     let slug = full.split(" — ").next().unwrap_or(&full).trim().to_string();
+                    if !valid_detail_slug(&slug) {
+                        continue;
+                    }
+                    if promote.iter().any(|p| p.part == name && p.slug == slug) {
+                        continue;
+                    }
                     let words: Vec<String> = slug
                         .split(['-', '_', ' '])
                         .filter(|w| w.len() >= 4)
@@ -231,28 +300,245 @@ impl Promoter {
         Ok(false)
     }
 
-    /// Move the candidates into their parts. Returns the report, with the backup directory when anything was written.
+    /// Apply every candidate that can be written: missing detail rows are added to the index and
+    /// quiet fact rows are moved into their parts. Returns the report, with the backup directory
+    /// when anything was written.
     ///
-    /// Crash safety (v0.4.8): every file gets ONE pristine backup at its relative path before its
-    /// first change (two rows into the same part no longer overwrite the backup with the moved
-    /// copy), each write is atomic, and only the exact row line is removed — prose that quotes the
-    /// row and deliberate blank blocks are not this command's business.
+    /// The detail table is checked before a backup or any write, so a shape this command does not
+    /// recognise fails without touching anything. Nothing is deleted; one pristine backup per
+    /// touched file is kept, and every error path restores all of them.
     pub fn apply(&self, days: u32, dry_run: bool) -> Result<Report, PromoError> {
         let mut report = self.report(days)?;
         report.dry_run = dry_run;
-        if dry_run || report.demote.is_empty() {
+        if dry_run {
             return Ok(report);
         }
-        let (applied, backup) = self.apply_rows(&report.demote)?;
+        let body = self.read("MEMORY.md")?;
+        let (body, promoted) = self.add_detail_rows(&body, &report.promote)?;
+        if report.demote.is_empty() && promoted.is_empty() {
+            return Ok(report);
+        }
+        let (applied, backup) = self.apply_rows(&body, &report.demote, promoted)?;
         report.applied = applied;
         report.backup = Some(backup.display().to_string());
         Ok(report)
     }
 
-    /// Move one row per candidate into its part and remove each row's own line from the index.
-    /// Every file is backed up once, before its first change, and **restored on every error path** —
-    /// a drift that stops the loop must not leave half a move behind (v0.4.9).
-    fn apply_rows(&self, demote: &[Row]) -> Result<(Vec<String>, PathBuf), PromoError> {
+    /// Add the missing `| §slug | part |` rows, preserving every other byte. A heading that exists
+    /// in another shape, appears twice, or has anything but the two-column table fails without a write.
+    fn add_detail_rows(
+        &self,
+        body: &str,
+        promote: &[PromoteCandidate],
+    ) -> Result<(String, Vec<String>), PromoError> {
+        if promote.is_empty() {
+            return Ok((body.to_string(), Vec::new()));
+        }
+        let nl = if body.contains("\r\n") { "\r\n" } else { "\n" };
+        let lines: Vec<&str> = body.split_inclusive('\n').collect();
+        let mut wanted: Vec<(String, String)> = Vec::new();
+        for candidate in promote {
+            if !valid_detail_part(&candidate.part) {
+                return Err(PromoError::Parse(format!(
+                    "detail table part name is not a plain .md file: {}",
+                    candidate.part
+                )));
+            }
+            if !valid_detail_slug(&candidate.slug) {
+                return Err(PromoError::Parse(format!(
+                    "detail table slug is not canonical: §{}",
+                    candidate.slug
+                )));
+            }
+            let pointer = format!("docs/memory-details/{}", candidate.part);
+            if !wanted
+                .iter()
+                .any(|(slug, file)| *slug == candidate.slug && *file == pointer)
+            {
+                wanted.push((candidate.slug.clone(), pointer));
+            }
+        }
+
+        let mut heading: Option<usize> = None;
+        for (i, raw) in lines.iter().enumerate() {
+            if let Some((_, text)) = detail_heading(raw) {
+                if text.starts_with("Detail sections") {
+                    if detail_line_text(raw).trim() != DETAIL_HEADING {
+                        return Err(PromoError::Parse(format!(
+                            "detail table heading has an unexpected shape: {}",
+                            detail_line_text(raw).trim()
+                        )));
+                    }
+                    if heading.replace(i).is_some() {
+                        return Err(PromoError::Parse(
+                            "detail table heading appears more than once in MEMORY.md".to_string(),
+                        ));
+                    }
+                }
+            }
+        }
+
+        let applied_for = |rows: &[(String, String)]| {
+            rows.iter()
+                .map(|(slug, pointer)| format!("MEMORY.md: indexed §{slug} at {pointer}"))
+                .collect::<Vec<String>>()
+        };
+
+        let Some(h) = heading else {
+            if lines.iter().any(|raw| {
+                detail_cells(raw)
+                    .is_some_and(|cells| cells.first().is_some_and(|cell| cell.starts_with('§')))
+            }) {
+                return Err(PromoError::Parse(
+                    "detail table rows exist without the expected heading".to_string(),
+                ));
+            }
+            let table = detail_table_block(&wanted, nl);
+            let mut out = String::from(body);
+            if !out.is_empty() {
+                if !out.ends_with('\n') {
+                    out.push_str(nl);
+                }
+                if !out.ends_with(&format!("{nl}{nl}")) {
+                    out.push_str(nl);
+                }
+            }
+            out.push_str(DETAIL_HEADING);
+            out.push_str(nl);
+            out.push_str(nl);
+            out.push_str(&table);
+            return Ok((out, applied_for(&wanted)));
+        };
+
+        let section_end = lines
+            .iter()
+            .enumerate()
+            .skip(h + 1)
+            .find(|(_, raw)| detail_heading(raw).is_some_and(|(level, _)| level <= 2))
+            .map(|(i, _)| i)
+            .unwrap_or(lines.len());
+        let first = (h + 1..section_end).find(|&i| !detail_line_text(lines[i]).trim().is_empty());
+
+        let Some(start) = first else {
+            let table = detail_table_block(&wanted, nl);
+            let mut out = String::new();
+            for raw in lines.iter().take(h + 1) {
+                out.push_str(raw);
+            }
+            if !out.ends_with('\n') {
+                out.push_str(nl);
+            }
+            out.push_str(nl);
+            out.push_str(&table);
+            for raw in lines.iter().skip(h + 1) {
+                out.push_str(raw);
+            }
+            return Ok((out, applied_for(&wanted)));
+        };
+
+        if !detail_line_text(lines[start]).trim_start().starts_with('|') {
+            return Err(PromoError::Parse(
+                "detail table is missing under its heading".to_string(),
+            ));
+        }
+        let header = detail_cells(lines[start])
+            .ok_or_else(|| PromoError::Parse("detail table header is malformed".to_string()))?;
+        if header != ["§", "File"] {
+            return Err(PromoError::Parse(format!(
+                "detail table header is not the two-column | § | File | shape: {}",
+                detail_line_text(lines[start]).trim()
+            )));
+        }
+        let sep = start + 1;
+        if sep >= section_end {
+            return Err(PromoError::Parse(
+                "detail table has no separator row".to_string(),
+            ));
+        }
+        let sep_cells = detail_cells(lines[sep])
+            .ok_or_else(|| PromoError::Parse("detail table separator is malformed".to_string()))?;
+        if sep_cells.len() != 2 || !separator_cell(sep_cells[0]) || !separator_cell(sep_cells[1]) {
+            return Err(PromoError::Parse(
+                "detail table separator is malformed".to_string(),
+            ));
+        }
+        let mut existing: Vec<(String, String)> = Vec::new();
+        let mut after = sep + 1;
+        while after < section_end && detail_line_text(lines[after]).trim_start().starts_with('|') {
+            let cells = detail_cells(lines[after])
+                .ok_or_else(|| PromoError::Parse("detail table row is malformed".to_string()))?;
+            if cells.len() != 2 {
+                return Err(PromoError::Parse(format!(
+                    "detail table row does not have two columns: {}",
+                    detail_line_text(lines[after]).trim()
+                )));
+            }
+            let slug = cells[0].strip_prefix('§').ok_or_else(|| {
+                PromoError::Parse(format!(
+                    "detail table row's first cell is not a §slug: {}",
+                    cells[0]
+                ))
+            })?;
+            if !valid_detail_slug(slug) {
+                return Err(PromoError::Parse(format!(
+                    "detail table slug is not canonical: §{slug}"
+                )));
+            }
+            let pointer = cells[1].trim_matches('`').trim();
+            if !valid_detail_pointer(pointer) {
+                return Err(PromoError::Parse(format!(
+                    "detail table row's file is not a plain .md pointer: {pointer}"
+                )));
+            }
+            existing.push((slug.to_string(), pointer.to_string()));
+            after += 1;
+        }
+        for (i, raw) in lines.iter().enumerate().take(section_end).skip(h + 1) {
+            if (i < start || i >= after) && detail_line_text(raw).trim_start().starts_with('|') {
+                return Err(PromoError::Parse(
+                    "detail section has more than one table".to_string(),
+                ));
+            }
+        }
+
+        let additions: Vec<(String, String)> = wanted
+            .into_iter()
+            .filter(|(slug, pointer)| {
+                !existing
+                    .iter()
+                    .any(|(have_slug, have_pointer)| have_slug == slug && have_pointer == pointer)
+            })
+            .collect();
+        if additions.is_empty() {
+            return Ok((body.to_string(), Vec::new()));
+        }
+
+        let mut out = String::new();
+        for (i, raw) in lines.iter().enumerate() {
+            out.push_str(raw);
+            if i + 1 == after {
+                if !out.ends_with('\n') {
+                    out.push_str(nl);
+                }
+                for (slug, pointer) in &additions {
+                    out.push_str(&format!("| §{slug} | `{pointer}` |"));
+                    out.push_str(nl);
+                }
+            }
+        }
+        Ok((out, applied_for(&additions)))
+    }
+
+    /// Add the prepared detail rows and move each demoted row into its part, removing each row's
+    /// own line from the index. Every file is backed up once, before its first change, and
+    /// **restored on every error path** — a drift that stops the loop must not leave half a move
+    /// behind (v0.4.9).
+    fn apply_rows(
+        &self,
+        initial_body: &str,
+        demote: &[Row],
+        promoted: Vec<String>,
+    ) -> Result<(Vec<String>, PathBuf), PromoError> {
         // One save's worth of backups is useful; an unbounded pile is clutter (v0.4.9).
         crate::util::prune_backups(&self.root.join("memory/logs"), &["promotion-apply-"], 5);
         let stamp = format!(
@@ -266,10 +552,14 @@ impl Promoter {
         let backup = self.root.join("memory/logs").join(&stamp);
         fs::create_dir_all(&backup)?;
         let mut backed: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut body = self.read("MEMORY.md")?;
+        let mut body = initial_body.to_string();
         let today = today_local();
         let mut applied: Vec<String> = Vec::new();
-        let mut run = || -> Result<(), PromoError> {
+        let run = || -> Result<(), PromoError> {
+            if backed.insert("MEMORY.md".to_string()) {
+                let dst = backup.join("MEMORY.md");
+                fs::copy(self.root.join("MEMORY.md"), &dst)?;
+            }
             for row in demote {
                 let part_rel = row.pointer.clone();
                 let part_path = self.root.join(&part_rel);
@@ -279,17 +569,12 @@ impl Promoter {
                     continue;
                 };
                 // One pristine copy per file, before its first change, restored by this relative path.
-                for rel in ["MEMORY.md".to_string(), part_rel.clone()] {
-                    if backed.insert(rel.clone()) {
-                        let src = self.root.join(&rel);
-                        if src.exists() {
-                            let dst = backup.join(&rel);
-                            if let Some(dir) = dst.parent() {
-                                fs::create_dir_all(dir)?;
-                            }
-                            fs::copy(&src, &dst)?;
-                        }
+                if backed.insert(part_rel.clone()) {
+                    let dst = backup.join(&part_rel);
+                    if let Some(dir) = dst.parent() {
+                        fs::create_dir_all(dir)?;
                     }
+                    fs::copy(&part_path, &dst)?;
                 }
                 if !part.contains(DEMOTED_HEADING) {
                     if !part.ends_with('\n') {
@@ -325,6 +610,7 @@ impl Promoter {
                 applied.push(format!("{part_rel}: {moved}"));
             }
             crate::util::write_atomic(&self.root.join("MEMORY.md"), &body)?;
+            applied.extend(promoted);
             Ok(())
         };
         if let Err(e) = run() {
@@ -361,6 +647,15 @@ mod tests {
         dir
     }
 
+    fn activate_subject(dir: &std::path::Path) {
+        let day = today_local();
+        fs::write(
+            dir.join(format!("memory/{day}.md")),
+            format!("# {day}\n\n- test subject work today\n"),
+        )
+        .unwrap();
+    }
+
     #[test]
     fn a_failed_apply_restores_the_parts_it_had_written() {
         let dir = fixture("applyfail");
@@ -380,7 +675,8 @@ mod tests {
                 pointer: "docs/memory-details/01.md".into(),
             },
         ];
-        let out = Promoter::new(&dir).apply_rows(&rows);
+        let body = fs::read_to_string(dir.join("MEMORY.md")).unwrap();
+        let out = Promoter::new(&dir).apply_rows(&body, &rows, Vec::new());
         assert!(out.is_err(), "a drifted row must fail the apply");
         // Nothing half-moved: the part is exactly as it was, and the rollback is audited.
         assert_eq!(
@@ -582,6 +878,217 @@ mod tests {
         assert!(
             index.contains("A fresh row.") && index.contains("\n\n\nA deliberate"),
             "{index}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_promotes_an_active_detail_section_into_the_detail_table() {
+        let dir = fixture("promote-apply");
+        activate_subject(&dir);
+        let before = fs::read_to_string(dir.join("MEMORY.md")).unwrap();
+        let report = Promoter::new(&dir).apply(100_000, false).unwrap();
+        assert!(report.demote.is_empty(), "{:?}", report.demote);
+        assert_eq!(report.promote.len(), 1);
+        assert_eq!(report.applied.len(), 1, "{:?}", report.applied);
+        assert!(
+            report.applied[0].contains("§test-subject"),
+            "{:?}",
+            report.applied
+        );
+        let after = fs::read_to_string(dir.join("MEMORY.md")).unwrap();
+        assert!(
+            after.contains("## Detail sections — the long entries"),
+            "{after}"
+        );
+        assert!(
+            after.contains("| §test-subject | `docs/memory-details/01.md` |"),
+            "{after}"
+        );
+        assert_eq!(after.matches("| §test-subject |").count(), 1);
+        let backup = PathBuf::from(report.backup.expect("a promotion writes a backup"));
+        assert_eq!(
+            fs::read_to_string(backup.join("MEMORY.md")).unwrap(),
+            before
+        );
+        let next = Promoter::new(&dir).report(100_000).unwrap();
+        assert!(next.promote.is_empty(), "{:?}", next.promote);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn promote_dry_run_leaves_the_index_untouched() {
+        let dir = fixture("promote-dry");
+        activate_subject(&dir);
+        let before = fs::read_to_string(dir.join("MEMORY.md")).unwrap();
+        let report = Promoter::new(&dir).apply(100_000, true).unwrap();
+        assert_eq!(report.promote.len(), 1);
+        assert!(report.applied.is_empty(), "{:?}", report.applied);
+        assert!(report.backup.is_none());
+        assert_eq!(fs::read_to_string(dir.join("MEMORY.md")).unwrap(), before);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn second_apply_does_not_duplicate_the_promoted_detail_row() {
+        let dir = fixture("promote-idempotent");
+        activate_subject(&dir);
+        let first = Promoter::new(&dir).apply(100_000, false).unwrap();
+        assert_eq!(first.applied.len(), 1, "{:?}", first.applied);
+        let second = Promoter::new(&dir).apply(100_000, false).unwrap();
+        assert!(second.promote.is_empty(), "{:?}", second.promote);
+        assert!(second.applied.is_empty(), "{:?}", second.applied);
+        assert!(second.backup.is_none());
+        let after = fs::read_to_string(dir.join("MEMORY.md")).unwrap();
+        assert_eq!(after.matches("| §test-subject |").count(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_promotes_into_an_existing_detail_table_without_reordering_it() {
+        let dir = fixture("promote-existing-table");
+        fs::write(
+            dir.join("docs/memory-details/02.md"),
+            "# Memory details — 02\n\n### §other-subject — a longer note\n\nLong form.\n",
+        )
+        .unwrap();
+        let path = dir.join("MEMORY.md");
+        let mut body = fs::read_to_string(&path).unwrap();
+        body.push_str("\n## Detail sections — the long entries\n\n| § | File |\n|---|---|\n| §other-subject | `docs/memory-details/02.md` |\n");
+        fs::write(&path, body).unwrap();
+        activate_subject(&dir);
+        let report = Promoter::new(&dir).apply(100_000, false).unwrap();
+        assert_eq!(report.promote.len(), 1);
+        assert_eq!(report.applied.len(), 1, "{:?}", report.applied);
+        let after = fs::read_to_string(&path).unwrap();
+        let other = after
+            .find("| §other-subject | `docs/memory-details/02.md` |")
+            .unwrap_or_else(|| panic!("{after}"));
+        let promoted = after
+            .find("| §test-subject | `docs/memory-details/01.md` |")
+            .unwrap_or_else(|| panic!("{after}"));
+        assert!(other < promoted, "{after}");
+        assert_eq!(after.matches("| §other-subject |").count(), 1);
+        assert_eq!(after.matches("| §test-subject |").count(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn duplicate_detail_headings_still_add_one_index_row() {
+        let dir = fixture("promote-duplicate");
+        let part = dir.join("docs/memory-details/01.md");
+        let mut text = fs::read_to_string(&part).unwrap();
+        text.push_str("\n### §test-subject — a second note\n\nAnother long form.\n");
+        fs::write(&part, text).unwrap();
+        activate_subject(&dir);
+        let report = Promoter::new(&dir).report(100_000).unwrap();
+        assert_eq!(report.promote.len(), 1, "{:?}", report.promote);
+        let applied = Promoter::new(&dir).apply(100_000, false).unwrap();
+        assert_eq!(applied.applied.len(), 1, "{:?}", applied.applied);
+        let after = fs::read_to_string(dir.join("MEMORY.md")).unwrap();
+        assert_eq!(after.matches("| §test-subject |").count(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_refuses_a_malformed_detail_table_and_writes_nothing() {
+        let dir = fixture("promote-malformed");
+        let path = dir.join("MEMORY.md");
+        let mut body = fs::read_to_string(&path).unwrap();
+        body.push_str(
+            "\n## Detail sections — the long entries\n\n| § | File | Note |\n|---|---|---|\n",
+        );
+        fs::write(&path, body.clone()).unwrap();
+        activate_subject(&dir);
+        let part_before = fs::read_to_string(dir.join("docs/memory-details/01.md")).unwrap();
+        let err = Promoter::new(&dir).apply(100_000, false).unwrap_err();
+        assert!(err.to_string().contains("detail table"), "{err}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), body);
+        assert_eq!(
+            fs::read_to_string(dir.join("docs/memory-details/01.md")).unwrap(),
+            part_before
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_refuses_a_repeated_detail_heading_and_writes_nothing() {
+        let dir = fixture("promote-duplicate-heading");
+        let path = dir.join("MEMORY.md");
+        let mut body = fs::read_to_string(&path).unwrap();
+        body.push_str(
+            "\n## Detail sections — the long entries\n\n| § | File |\n|---|---|\n\n## Detail sections — the long entries\n\n| § | File |\n|---|---|\n",
+        );
+        fs::write(&path, &body).unwrap();
+        activate_subject(&dir);
+        let err = Promoter::new(&dir).apply(100_000, false).unwrap_err();
+        assert!(err.to_string().contains("more than once"), "{err}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), body);
+        assert!(
+            !dir.join("memory/logs").exists(),
+            "a refused table must not leave a backup"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_refuses_a_detail_heading_in_another_shape_and_writes_nothing() {
+        let dir = fixture("promote-wrong-heading");
+        let path = dir.join("MEMORY.md");
+        let mut body = fs::read_to_string(&path).unwrap();
+        body.push_str("\n### Detail sections — the long entries\n\n| § | File |\n|---|---|\n");
+        fs::write(&path, &body).unwrap();
+        activate_subject(&dir);
+        let err = Promoter::new(&dir).apply(100_000, false).unwrap_err();
+        assert!(err.to_string().contains("unexpected shape"), "{err}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), body);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_refuses_a_malformed_detail_table_without_its_heading_and_writes_nothing() {
+        let dir = fixture("promote-headless-table");
+        let path = dir.join("MEMORY.md");
+        let mut body = fs::read_to_string(&path).unwrap();
+        body.push_str(
+            "\n| § | File | Note |\n|---|---|---|\n| §other | `docs/memory-details/02.md` | x |\n",
+        );
+        fs::write(&path, &body).unwrap();
+        activate_subject(&dir);
+        let err = Promoter::new(&dir).apply(100_000, false).unwrap_err();
+        assert!(
+            err.to_string().contains("without the expected heading"),
+            "{err}"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), body);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_backs_up_memory_once_when_demoting_and_promoting() {
+        let dir = fixture("promote-mixed");
+        let today = chrono::Local::now().date_naive();
+        let old = (today - chrono::Duration::days(300)).format("%Y-%m-%d");
+        let fresh = today.format("%Y-%m-%d");
+        let before = format!(
+            "# MEMORY.md\n\n## Read these first\n- **A protected row.** (2020-01-01) — `docs/memory-details/01.md`\n\n## Subject facts\n- **A quiet row.** ({old}) — `docs/memory-details/01.md`\n- **A fresh row.** ({fresh}) — `docs/memory-details/01.md`\n- **A runbook row.** (2020-01-01) — `docs/runbooks/memory.md`\n"
+        );
+        fs::write(dir.join("MEMORY.md"), &before).unwrap();
+        activate_subject(&dir);
+        let report = Promoter::new(&dir).apply(180, false).unwrap();
+        assert_eq!(report.demote.len(), 1, "{:?}", report.demote);
+        assert_eq!(report.promote.len(), 1);
+        assert_eq!(report.applied.len(), 2, "{:?}", report.applied);
+        let after = fs::read_to_string(dir.join("MEMORY.md")).unwrap();
+        assert!(!after.contains("- **A quiet row.**"), "{after}");
+        assert!(
+            after.contains("| §test-subject | `docs/memory-details/01.md` |"),
+            "{after}"
+        );
+        let backup = PathBuf::from(report.backup.expect("the apply writes a backup"));
+        assert_eq!(
+            fs::read_to_string(backup.join("MEMORY.md")).unwrap(),
+            before
         );
         let _ = fs::remove_dir_all(&dir);
     }

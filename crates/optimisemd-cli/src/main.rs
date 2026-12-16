@@ -29,7 +29,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Report demote candidates and promote candidates; apply the demotions with --apply.
+    /// Report demote and promote candidates; apply both with --apply.
     Promote(PromoteArgs),
     /// Check the memory indexes (MEMORY.md and docs/lesson-details.md unless paths are given).
     Check {
@@ -247,7 +247,7 @@ struct PromoteArgs {
     days: u32,
     #[arg(long)]
     apply: bool,
-    /// With --apply: show what would move and write nothing.
+    /// With --apply: show what would change and write nothing.
     #[arg(long)]
     dry_run: bool,
     #[arg(long)]
@@ -400,7 +400,7 @@ fn promote(root: &Path, a: PromoteArgs) -> Result<i32, Box<dyn std::error::Error
                 body.push('\n');
             }
             body.push_str(
-                "## Promote (a detail section whose words are active but has no index row)\n\n",
+                "## Promote (a detail section whose words are active but has no index row; `--apply`)\n\n",
             );
             if report.promote.is_empty() {
                 body.push_str("none\n");
@@ -428,12 +428,28 @@ fn promote(root: &Path, a: PromoteArgs) -> Result<i32, Box<dyn std::error::Error
     let report = promoter.apply(a.days, a.dry_run)?;
     if a.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
-    } else {
-        for line in &report.applied {
-            println!("moved: {line}");
+    } else if a.dry_run {
+        println!("DEMOTE candidates: {}", report.demote.len());
+        for r in &report.demote {
+            println!("   ({}) {}  → {}", r.date, r.text, r.pointer);
         }
         println!(
-            "moved {} row(s); backup {}",
+            "PROMOTE candidates (tier-2 subject active, no row): {}",
+            report.promote.len()
+        );
+        for p in &report.promote {
+            println!("   {} §{}", p.part, p.slug);
+        }
+        println!(
+            "would apply {} change(s); no writes",
+            report.demote.len() + report.promote.len()
+        );
+    } else {
+        for line in &report.applied {
+            println!("applied: {line}");
+        }
+        println!(
+            "applied {} change(s); backup {}",
             report.applied.len(),
             report.backup.as_deref().unwrap_or("(none)")
         );

@@ -134,7 +134,7 @@ fn promote_dry_run_writes_nothing_and_records_no_audit() {
     .unwrap();
     fs::write(
         root.join("memory/2026-11-13.md"),
-        "# 2026-11-13\n\n- today's line\n",
+        "# 2026-11-13\n\n- test subject line\n",
     )
     .unwrap();
     fs::write(
@@ -158,6 +158,8 @@ fn promote_dry_run_writes_nothing_and_records_no_audit() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(fs::read_to_string(root.join("MEMORY.md")).unwrap(), before);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("§test-subject"), "{stdout}");
     let log = root.join("memory/logs/repo-writes.log");
     if log.exists() {
         let text = fs::read_to_string(&log).unwrap();
