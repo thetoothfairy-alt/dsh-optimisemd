@@ -91,6 +91,17 @@ fn git_dated(root: &Path, args: &[&str], date: &str) {
     );
 }
 
+fn passing_checker(root: &Path) {
+    let path = root.join("scripts/check-memory-index.sh");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
 fn script(root: &Path, rel: &str, body: &str) {
     let path = root.join(rel);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -100,6 +111,7 @@ fn script(root: &Path, rel: &str, body: &str) {
 #[test]
 fn self_repair_rebuilds_a_missing_session_index_and_digest() {
     let root = temp("reports");
+    passing_checker(&root);
     fs::create_dir_all(root.join("docs")).unwrap();
     let home = temp("reports-home");
     transcript(
@@ -189,6 +201,7 @@ fn self_repair_reports_one_store_wide_usage_per_track() {
 #[test]
 fn self_repair_rewrites_a_stale_measured_block() {
     let root = temp("counts");
+    passing_checker(&root);
     let home = temp("counts-home");
     fs::create_dir_all(root.join("docs/memory-details")).unwrap();
     fs::create_dir_all(root.join("docs/runbooks")).unwrap();
@@ -373,6 +386,12 @@ fn self_repair_says_a_healed_nightly_is_fixed_since() {
 fn self_repair_sees_a_stale_export_whose_row_count_still_matches() {
     let root = temp("export-stale");
     let home = temp("export-stale-home");
+    fs::create_dir_all(root.join("scripts")).unwrap();
+    fs::write(
+        root.join("scripts/check-memory-index.sh"),
+        "#!/bin/sh\nexit 0\n",
+    )
+    .unwrap();
     let out = run(
         &root,
         &home,
@@ -414,6 +433,7 @@ fn self_repair_sees_a_stale_export_whose_row_count_still_matches() {
 #[test]
 fn self_repair_rebuilds_a_digest_whose_row_count_still_matches() {
     let root = temp("digest-stale");
+    passing_checker(&root);
     fs::create_dir_all(root.join("docs")).unwrap();
     let home = temp("digest-stale-home");
     transcript(

@@ -243,7 +243,7 @@ impl RepoWriter {
     ) -> napi::Result<Written> {
         let w = self
             .inner
-            .save(
+            .save_checked(
                 &text,
                 &date,
                 &pointer,

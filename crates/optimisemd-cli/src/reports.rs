@@ -485,7 +485,8 @@ pub fn session_index(root: &Path, check: bool) -> Result<i32, Box<dyn std::error
         total / 1024 / 1024,
         archived
     ));
-    optimisemd_core::write_atomic(&out, &format!("{}\n", lines.join("\n")))?;
+    optimisemd_core::Repo::new(root)
+        .write_checked("docs/session-index.md", &format!("{}\n", lines.join("\n")))?;
     println!(
         "wrote {}: {} sessions, {} MB",
         out.display(),
@@ -655,8 +656,8 @@ pub fn session_commits(root: &Path, days: &str) -> Result<i32, Box<dyn std::erro
         unjoined.len(),
         machine.len()
     ));
-    optimisemd_core::write_atomic(
-        &root.join("docs/session-commits.md"),
+    optimisemd_core::Repo::new(root).write_checked(
+        "docs/session-commits.md",
         &format!("{}\n", lines.join("\n")),
     )?;
     println!(
@@ -752,8 +753,8 @@ pub fn memory_log_index(root: &Path) -> Result<i32, Box<dyn std::error::Error>> 
     lines.push(String::new());
     lines.push(format!("**{} days · {} MB of logs.** A day with no headings says so by having none — that is the signal to go and read it.",
         rows.len(), total / 1024 / 1024));
-    optimisemd_core::write_atomic(
-        &root.join("docs/memory-log-index.md"),
+    optimisemd_core::Repo::new(root).write_checked(
+        "docs/memory-log-index.md",
         &format!("{}\n", lines.join("\n")),
     )?;
     println!(
@@ -776,7 +777,7 @@ pub fn session_digest(root: &Path) -> Result<i32, Box<dyn std::error::Error>> {
         return Ok(1);
     };
     fs::create_dir_all(root.join("memory/logs"))?;
-    optimisemd_core::write_atomic(&root.join("memory/logs/session-digest.md"), &body)?;
+    optimisemd_core::Repo::new(root).write_checked("memory/logs/session-digest.md", &body)?;
     println!(
         "wrote memory/logs/session-digest.md: {} sessions",
         digest.rows

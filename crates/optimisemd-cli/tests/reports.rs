@@ -25,7 +25,14 @@ fn temp(label: &str) -> PathBuf {
     let dir =
         std::env::temp_dir().join(format!("optimisemd-it-{}-{label}-{n}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    fs::create_dir_all(dir.join("scripts")).unwrap();
+    let checker = dir.join("scripts/check-memory-index.sh");
+    fs::write(&checker, "#!/usr/bin/env bash\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&checker, fs::Permissions::from_mode(0o755)).unwrap();
+    }
     // The binary canonicalises its root and drops Windows' \\?\ prefix; the fixture must spell the
     // workspace the same way.
     let abs = fs::canonicalize(&dir).unwrap();
@@ -889,6 +896,9 @@ fn digest_dates_do_not_depend_on_a_date_command() {
          {\"type\":\"session/title\",\"data\":{\"title\":\"A dated session\"}}\n",
     );
     let empty_path = temp("digest-empty-path");
+    // The mandatory checker needs bash; no other command (including date) is on PATH.
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("/bin/bash", empty_path.join("bash")).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_dsh-optimisemd"))
         .args(["session-digest"])
         .current_dir(&root)
@@ -906,5 +916,61 @@ fn digest_dates_do_not_depend_on_a_date_command() {
     assert!(
         digest.contains(&when),
         "the digest must date the row as {when:?}: {digest}"
+    );
+}
+
+#[test]
+fn a_script_only_finder_answers_find_context_and_baseline() {
+    if !optimisemd_core::util::shell_available() {
+        return no_shell("script-only finder in context and baseline");
+    }
+    let root = temp("finder-script-modes");
+    let home = temp("finder-script-modes-home");
+    std::fs::create_dir_all(root.join("bin")).unwrap();
+    std::fs::create_dir_all(root.join("docs")).unwrap();
+    std::fs::create_dir_all(root.join("memory/logs")).unwrap();
+    std::fs::write(
+        root.join("docs/guide.md"),
+        "# Guide\n## Rule\nA useful rule.\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("memory/logs/find-index.json"), "{}").unwrap();
+    let finder = root.join("bin/dsh-belfind");
+    std::fs::write(
+        &finder,
+        "#!/usr/bin/env bash\nif [ \"$1\" = find ] && [ \"$2\" = --json ]; then printf '%s' '{\"query\":\"useful\",\"results\":[{\"score\":1,\"path\":\"docs/guide.md\",\"heading\":\"Rule\",\"line\":2,\"matched\":\"A useful rule.\",\"snippet\":\"A useful rule.\"}]}'; else printf 'indexed\\n'; fi\n",
+    )
+    .unwrap();
+    let out = run(&root, &home, &["find", "--context", "useful"]);
+    assert!(
+        out.status.success(),
+        "context: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let context: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(context["results"][0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("A useful rule."));
+    assert_eq!(context["unavailable"].as_array().unwrap().len(), 0);
+    let out = run(&root, &home, &["baseline", "--request", "useful"]);
+    assert!(
+        out.status.success(),
+        "baseline: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let baseline: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        baseline["fixed_requests"][0]["returned_context"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("A useful rule.")
+    );
+    assert_eq!(
+        baseline["fixed_requests"][0]["unavailable"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
     );
 }

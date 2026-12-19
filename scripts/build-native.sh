@@ -25,5 +25,18 @@ case "$os" in
 esac
 [ -f "$src" ] || { echo "missing build output: $src" >&2; exit 1; }
 mkdir -p native
-cp "$src" "$dest"
+# Switch names on install: overwriting the destination in place breaks a process that already
+# has this addon loaded. The old file stays intact for that process until it exits.
+tmp=$(mktemp "$dest.tmp.XXXXXX")
+trap 'rm -f "$tmp"' EXIT
+cp "$src" "$tmp"
+chmod 755 "$tmp"
+if [ "$os" = win32 ]; then
+  # Git Bash's mv can unlink the destination before renaming. Node's rename asks Windows to
+  # replace it in one operation and fails while a process has the old addon loaded.
+  node -e 'const fs = require("node:fs"); try { fs.renameSync(process.argv[1], process.argv[2]) } catch (error) { console.error(`could not replace ${process.argv[2]}: ${error.message}; the existing addon was left unchanged. Restart processes using it and retry.`); process.exitCode = 1 }' "$tmp" "$dest"
+else
+  mv -f "$tmp" "$dest"
+fi
+trap - EXIT
 echo "installed $dest"

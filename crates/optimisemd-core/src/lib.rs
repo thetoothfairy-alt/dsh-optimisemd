@@ -5,10 +5,16 @@
 //! cannot disagree about what the store means.
 
 pub mod audit;
+pub mod baseline;
+pub mod context;
+pub mod docs_check;
+pub mod lifecycle;
 pub mod promo;
 pub mod repo;
+pub mod revision;
 pub mod snapshot;
 pub mod store;
+pub mod txn;
 pub mod util;
 
 pub use promo::{Promoter, Report, Row};

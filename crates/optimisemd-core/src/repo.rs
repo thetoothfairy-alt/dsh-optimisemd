@@ -6,7 +6,6 @@
 
 use serde::Serialize;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, thiserror::Error)]
@@ -118,9 +117,9 @@ impl Repo {
         self.root.join("MEMORY.md")
     }
 
-    /// The one creation call: a dated index row, optionally its detail section and the day's line.
+    /// Plan the creation of a dated index row, optional detail section and day's line without writing.
     #[allow(clippy::too_many_arguments)]
-    pub fn save(
+    fn plan_save(
         &self,
         text: &str,
         date: &str,
@@ -129,7 +128,7 @@ impl Repo {
         part: Option<&str>,
         slug: Option<&str>,
         detail: Option<&str>,
-    ) -> Result<Written, RepoError> {
+    ) -> Result<(Vec<crate::txn::Change>, Written), RepoError> {
         let text = text.trim();
         if text.is_empty() {
             return Err(RepoError::Invalid("text is empty".into()));
@@ -182,7 +181,8 @@ impl Repo {
             }
         }
         let memory = self.memory_path();
-        let body = fs::read_to_string(&memory)?;
+        let original = fs::read_to_string(&memory)?;
+        let body = original.clone();
         // Duplicate = the same fact already in a ROW. Prose or a heading that happens to quote the
         // words is not an index row, and a shared opening is not the same fact.
         for line in body.lines() {
@@ -243,7 +243,11 @@ impl Repo {
         if !body.ends_with('\n') {
             body.push('\n');
         }
-        crate::util::write_atomic(&memory, &body)?;
+        let mut changes = vec![crate::txn::Change {
+            path: memory.clone(),
+            before: Some(original.into_bytes()),
+            after: Some(body.into_bytes()),
+        }];
 
         let mut written = Written {
             row: row.clone(),
@@ -252,26 +256,66 @@ impl Repo {
         };
         if let (Some(part), Some(slug), Some(detail)) = (part, slug, detail) {
             let path = self.root.join("docs/memory-details").join(part);
-            let mut part_body = if path.exists() {
-                fs::read_to_string(&path)?
-            } else {
-                format!("# Memory details — {part}\n\n")
+            let part_before = match fs::read(&path) {
+                Ok(b) => Some(b),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e.into()),
+            };
+            let mut part_body = match &part_before {
+                Some(b) => String::from_utf8(b.to_vec())
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?,
+                None => format!("# Memory details — {part}\n\n"),
             };
             if !part_body.ends_with('\n') {
                 part_body.push('\n');
             }
             part_body.push_str(&format!("\n### §{slug}\n\n{}\n", detail.trim()));
-            crate::util::write_atomic(&path, &part_body)?;
+            changes.push(crate::txn::Change {
+                path: path.clone(),
+                before: part_before,
+                after: Some(part_body.into_bytes()),
+            });
             written.part = Some(path.display().to_string());
         }
-        self.append_day(date, &format!("{text} — `{pointer}`"))?;
-        written.day = Some(self.day_path(date).display().to_string());
-        Ok(written)
+        let day = self.day_path(date);
+        let day_before = match fs::read(&day) {
+            Ok(b) => Some(b),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        let mut day_body = match &day_before {
+            Some(b) => String::from_utf8(b.to_vec())
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?,
+            None => format!("# {date}\n\n"),
+        };
+        day_body.push_str(&format!("- {}\n", format!("{text} — `{pointer}`").trim()));
+        changes.push(crate::txn::Change {
+            path: day.clone(),
+            before: day_before,
+            after: Some(day_body.into_bytes()),
+        });
+        written.day = Some(day.display().to_string());
+        Ok((changes, written))
     }
 
-    /// The creation call with the workspace's checks as the gate (P4): back up what will change, write, run
-    /// `scripts/check-memory-index.sh`, and restore the backups if it fails. A save that would land an invalid index is
-    /// refused, not reported.
+    /// The one creation call, planned completely before the atomic, compare-checked write.
+    #[allow(clippy::too_many_arguments)]
+    pub fn save(
+        &self,
+        text: &str,
+        date: &str,
+        pointer: &str,
+        section: Option<&str>,
+        part: Option<&str>,
+        slug: Option<&str>,
+        detail: Option<&str>,
+    ) -> Result<Written, RepoError> {
+        // There is no unchecked creation route: even this low-level entry point uses the gate.
+        self.save_checked(text, date, pointer, section, part, slug, detail)
+    }
+
+    /// Save through the shared transaction gate. A failed writer or checker restores only content
+    /// that still belongs to this save; a concurrent edit is retained and reported.
     #[allow(clippy::too_many_arguments)]
     pub fn save_checked(
         &self,
@@ -283,101 +327,102 @@ impl Repo {
         slug: Option<&str>,
         detail: Option<&str>,
     ) -> Result<Written, RepoError> {
-        // Housekeeping before the write: one save's worth of backups is useful, an unbounded pile
-        // is clutter, and a crashed write's temp file is litter (v0.4.9).
+        let script = self.root.join("scripts/check-memory-index.sh");
+        if !script.is_file() {
+            return Err(RepoError::Invalid("save refused: not checked; scripts/check-memory-index.sh is missing, so no files were written".into()));
+        }
         crate::util::prune_backups(&self.root.join("memory/logs"), &["save-"], 5);
         let day = std::time::Duration::from_secs(86_400);
         crate::util::prune_tmp(&self.root, day);
         crate::util::prune_tmp(&self.root.join("memory"), day);
-        let stamp = std::process::id();
-        let backup = self.root.join("memory/logs").join(format!("save-{stamp}"));
+        let (changes, written) =
+            self.plan_save(text, date, pointer, section, part, slug, detail)?;
+        let backup = self
+            .root
+            .join("memory/logs")
+            .join(format!("save-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&backup)?;
-        let mem = self.memory_path();
-        let part_path = part.map(|p| self.root.join("docs/memory-details").join(p));
-        let day_path = self.day_path(date);
-        let mut saved: Vec<(PathBuf, PathBuf)> = Vec::new();
-        if mem.exists() {
-            let dst = backup.join("MEMORY.md");
-            std::fs::copy(&mem, &dst)?;
-            saved.push((mem.clone(), dst));
-        }
-        if let Some(p) = &part_path {
-            if p.exists() && p.is_file() {
-                // Keep the two kinds of file in separate folders: a part called MEMORY.md, or
-                // named for the same day, must not overwrite this save's other backup.
-                let name = p
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_else(|| "part.md".into());
-                let dst = backup.join("parts").join(name);
-                std::fs::create_dir_all(dst.parent().unwrap())?;
-                std::fs::copy(p, &dst)?;
-                saved.push((p.clone(), dst));
+        for c in &changes {
+            if let Some(bytes) = &c.before {
+                let name = c.path.file_name().unwrap_or_default();
+                let copy = if name == "MEMORY.md" {
+                    backup.join("MEMORY.md")
+                } else if c.path.starts_with(self.root.join("docs/memory-details")) {
+                    backup.join("part.md")
+                } else {
+                    backup.join("day.md")
+                };
+                std::fs::write(copy, bytes)?;
             }
         }
-        if day_path.exists() && day_path.is_file() {
-            let name = day_path
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| "day.md".into());
-            let dst = backup.join("days").join(name);
-            std::fs::create_dir_all(dst.parent().unwrap())?;
-            std::fs::copy(&day_path, &dst)?;
-            saved.push((day_path.clone(), dst));
-        }
-        // Restore every tracked file and remove the ones this save created. Used both when the write
-        // itself fails partway and when the gate refuses the result.
-        let restore = |saved: &[(PathBuf, PathBuf)]| -> std::io::Result<()> {
-            for (orig, copy) in saved {
-                std::fs::copy(copy, orig)?;
-            }
-            if !saved.iter().any(|(o, _)| o == &day_path) && day_path.exists() {
-                std::fs::remove_file(&day_path)?;
-            }
-            if let Some(p) = &part_path {
-                if !saved.iter().any(|(o, _)| o == p) && p.exists() {
-                    std::fs::remove_file(p)?;
-                }
-            }
-            Ok(())
-        };
-        let written = match self.save(text, date, pointer, section, part, slug, detail) {
-            Ok(w) => w,
-            Err(e) => {
-                // A save that fails after MEMORY.md was written must not leave the row behind.
-                let _ = restore(&saved);
-                let _ =
-                    crate::audit::record(&self.root, "save", "rolled-back", &["MEMORY.md".into()]);
-                return Err(e);
-            }
-        };
+        let outcome = crate::txn::apply_at(&self.root, changes, || self.run_memory_gate());
         let mut touched: Vec<String> = vec!["MEMORY.md".into()];
         if let Some(p) = part {
             touched.push(format!("docs/memory-details/{p}"));
         }
         touched.push(format!("memory/{date}.md"));
+        match outcome {
+            Ok(()) => {
+                let _ = crate::audit::record(&self.root, "save", "applied", &touched);
+                Ok(written)
+            }
+            Err(e) => {
+                let _ = crate::audit::record(&self.root, "save", e.rollback_status(), &touched);
+                Err(RepoError::Invalid(e.operation_failure("save")))
+            }
+        }
+    }
+
+    /// Run the mandatory workspace checker without changing anything.
+    pub fn check_workspace(&self) -> Result<(), RepoError> {
+        self.run_memory_gate().map_err(RepoError::Invalid)
+    }
+
+    /// Write one workspace file through the required checker and compare-checked transaction.
+    pub fn write_checked(&self, rel: &str, body: &str) -> Result<(), RepoError> {
+        if rel.contains("..") || Path::new(rel).is_absolute() {
+            return Err(RepoError::Invalid(
+                "checked output must be a workspace-relative path".into(),
+            ));
+        }
+        if !self.root.join("scripts/check-memory-index.sh").is_file() {
+            return Err(RepoError::Invalid(
+                "write refused: not checked; scripts/check-memory-index.sh is missing".into(),
+            ));
+        }
+        let change = crate::txn::Change::put(&self.root, rel, body.as_bytes().to_vec())?;
+        crate::txn::apply_at(&self.root, vec![change], || self.run_memory_gate())
+            .map_err(|e| RepoError::Invalid(e.operation_failure("checked write")))
+    }
+
+    /// Write a generated report through the same required checker and compare-checked transaction.
+    pub fn write_generated_log(&self, rel: &str, body: &str) -> Result<(), RepoError> {
+        if !rel.starts_with("memory/logs/") || rel.contains("..") {
+            return Err(RepoError::Invalid(
+                "generated output must stay under memory/logs/".into(),
+            ));
+        }
+        if !self.root.join("scripts/check-memory-index.sh").is_file() {
+            return Err(RepoError::Invalid(
+                "write refused: not checked; scripts/check-memory-index.sh is missing".into(),
+            ));
+        }
+        let change = crate::txn::Change::put(&self.root, rel, body.as_bytes().to_vec())?;
+        crate::txn::apply_at(&self.root, vec![change], || self.run_memory_gate())
+            .map_err(|e| RepoError::Invalid(e.operation_failure("generated log")))
+    }
+
+    /// The workspace checker is mandatory for every checked core write. There is no fallback.
+    fn run_memory_gate(&self) -> Result<(), String> {
         let script = self.root.join("scripts/check-memory-index.sh");
-        if !script.exists() {
-            let _ = crate::audit::record(&self.root, "save", "applied", &touched);
-            return Ok(written);
+        if !script.is_file() {
+            return Err("not checked: scripts/check-memory-index.sh is missing".into());
         }
-        // The checker runs directly when it is executable (a shim or the binary); the fallbacks
-        // cover hosts that cannot execute a .sh at all (Windows).
-        let gate = crate::util::run_script(&script, &self.root);
-        if gate.as_ref().map(|o| o.status.success()).unwrap_or(false) {
-            let _ = crate::audit::record(&self.root, "save", "applied", &touched);
-            return Ok(written);
+        let output = crate::util::run_script(&script, &self.root);
+        if output.as_ref().map(|o| o.status.success()).unwrap_or(false) {
+            return Ok(());
         }
-        if let Err(e) = restore(&saved) {
-            let _ = crate::audit::record(&self.root, "save", "rollback-failed", &touched);
-            return Err(RepoError::Invalid(format!(
-                "the index check failed and the rollback also failed ({e}) — inspect MEMORY.md and the backup at {}",
-                backup.display()
-            )));
-        }
-        // Report WHY, not just that it failed: the checker's findings are the reason, and a generic message sends the
-        // session hunting through files it may not have touched (the summary line is dropped).
-        let findings = gate
+        let findings = output
             .as_ref()
             .ok()
             .map(|o| {
@@ -387,17 +432,8 @@ impl Repo {
                     String::from_utf8_lossy(&o.stderr)
                 )
             })
-            .map(|text| {
-                text.lines()
-                    .filter(|l| !l.trim().is_empty() && !l.starts_with("indexes "))
-                    .take(3)
-                    .collect::<Vec<_>>()
-                    .join("; ")
-            })
             .unwrap_or_default();
-        let msg = gate_failure_message(&gate, &findings);
-        let _ = crate::audit::record(&self.root, "save", "rolled-back", &touched);
-        Err(RepoError::Invalid(msg))
+        Err(gate_failure_message(&output, &findings))
     }
 
     /// Supersede an existing row in place: the new text and date replace the old one, never a second row.
@@ -432,7 +468,8 @@ impl Repo {
             return Err(RepoError::Pointer(pointer.to_string()));
         }
         let memory = self.memory_path();
-        let body = fs::read_to_string(&memory)?;
+        let original = fs::read_to_string(&memory)?;
+        let body = original.clone();
         // Only rows are candidates: a heading or a paragraph that quotes the words is not a row.
         let hits: Vec<&str> = body
             .lines()
@@ -456,14 +493,36 @@ impl Repo {
             .collect::<Vec<_>>()
             .join("\n")
             + "\n";
-        crate::util::write_atomic(&memory, &new_body)?;
-        let _ = crate::audit::record(
-            &self.root,
-            "supersede",
-            "applied",
-            &["MEMORY.md".to_string()],
-        );
-        Ok(row)
+        if !self.root.join("scripts/check-memory-index.sh").is_file() {
+            return Err(RepoError::Invalid(
+                "supersede refused: not checked; scripts/check-memory-index.sh is missing".into(),
+            ));
+        }
+        let change = crate::txn::Change {
+            path: memory,
+            before: Some(original.into_bytes()),
+            after: Some(new_body.into_bytes()),
+        };
+        match crate::txn::apply_at(&self.root, vec![change], || self.run_memory_gate()) {
+            Ok(()) => {
+                let _ = crate::audit::record(
+                    &self.root,
+                    "supersede",
+                    "applied",
+                    &["MEMORY.md".to_string()],
+                );
+                Ok(row)
+            }
+            Err(e) => {
+                let _ = crate::audit::record(
+                    &self.root,
+                    "supersede",
+                    e.rollback_status(),
+                    &["MEMORY.md".to_string()],
+                );
+                Err(RepoError::Invalid(e.operation_failure("supersede")))
+            }
+        }
     }
 
     fn day_path(&self, date: &str) -> PathBuf {
@@ -478,18 +537,31 @@ impl Repo {
             )));
         }
         let path = self.day_path(date);
+        if !self.root.join("scripts/check-memory-index.sh").is_file() {
+            return Err(RepoError::Invalid(
+                "day append refused: not checked; scripts/check-memory-index.sh is missing".into(),
+            ));
+        }
         fs::create_dir_all(path.parent().unwrap_or(Path::new(".")))?;
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)?;
-        let header = if fs::metadata(&path).map(|m| m.len()).unwrap_or(0) == 0 {
-            format!("# {date}\n\n")
-        } else {
-            String::new()
+        let before = match fs::read(&path) {
+            Ok(bytes) => Some(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
         };
-        file.write_all(header.as_bytes())?;
-        file.write_all(format!("- {}\n", text.trim()).as_bytes())?;
+        let mut body = match &before {
+            Some(bytes) => String::from_utf8(bytes.clone())
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?,
+            None => format!("# {date}\n\n"),
+        };
+        body.push_str(&format!("- {}\n", text.trim()));
+        let change = crate::txn::Change {
+            path: path.clone(),
+            before,
+            after: Some(body.into_bytes()),
+        };
+        crate::txn::apply_at(&self.root, vec![change], || self.run_memory_gate())
+            .map_err(|e| RepoError::Invalid(e.operation_failure("day append")))?;
+        let _ = crate::audit::record(&self.root, "append-day", "applied", &["memory".to_string()]);
         Ok(path)
     }
 }
@@ -501,11 +573,9 @@ fn gate_failure_message(
     findings: &str,
 ) -> String {
     match gate {
-        Err(e) => format!("the index check could not run ({e}); the save was rolled back"),
-        Ok(_) if findings.is_empty() => {
-            "the index check failed; the save was rolled back".to_string()
-        }
-        Ok(_) => format!("the index check failed; the save was rolled back — {findings}"),
+        Err(e) => format!("the index check could not run ({e})"),
+        Ok(_) if findings.is_empty() => "the index check failed".to_string(),
+        Ok(_) => format!("the index check failed — {findings}"),
     }
 }
 
@@ -533,6 +603,14 @@ mod tests {
         fs::create_dir_all(dir.join("docs/memory-details")).unwrap();
         fs::create_dir_all(dir.join("memory")).unwrap();
         fs::write(dir.join("MEMORY.md"), "# MEMORY.md\n\n## Read these first\n- **Never touch the live service.** (2026-01-01) — `docs/hard-won.md`\n\n## Subject facts\n- **An existing row.** (2026-01-01) — `docs/memory-details/01.md`\n").unwrap();
+        fs::create_dir_all(dir.join("scripts")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let gate = dir.join("scripts/check-memory-index.sh");
+            fs::write(&gate, "#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(&gate, fs::Permissions::from_mode(0o755)).unwrap();
+        }
         dir
     }
 
@@ -752,6 +830,14 @@ mod tests {
     #[test]
     fn a_successful_save_is_audited() {
         let dir = workspace("audit");
+        std::fs::create_dir_all(dir.join("scripts")).unwrap();
+        let gate = dir.join("scripts/check-memory-index.sh");
+        std::fs::write(&gate, "#!/usr/bin/env bash\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&gate, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         let repo = Repo::new(&dir);
         repo.save_checked(
             "An audited fact.",
@@ -842,6 +928,14 @@ mod hardening_tests {
         fs::create_dir_all(dir.join("docs/memory-details")).unwrap();
         fs::create_dir_all(dir.join("memory")).unwrap();
         fs::write(dir.join("MEMORY.md"), "# MEMORY.md\n\n## Read these first\n- **Never touch the live service.** (2026-01-01) — `docs/hard-won.md`\n\n## Subject facts\n- **An existing row.** (2026-01-01) — `docs/memory-details/01.md`\n").unwrap();
+        fs::create_dir_all(dir.join("scripts")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let gate = dir.join("scripts/check-memory-index.sh");
+            fs::write(&gate, "#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(&gate, fs::Permissions::from_mode(0o755)).unwrap();
+        }
         dir
     }
 
@@ -1175,6 +1269,24 @@ mod hardening_tests {
     }
 
     #[test]
+    fn a_gate_that_prevents_rollback_must_not_report_a_completed_rollback() {
+        let dir = workspace("gate-rollback");
+        fs::create_dir_all(dir.join("scripts")).unwrap();
+        let gate = dir.join("scripts/check-memory-index.sh");
+        fs::write(&gate, "#!/usr/bin/env bash\necho 'concurrent change' >> docs/target.md\necho planted; exit 1\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&gate, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let repo = Repo::new(&dir);
+        let out = format!("{:?}", repo.write_checked("docs/target.md", "# New\n"));
+        assert!(out.contains("rollback incomplete"), "{out}");
+        assert!(!out.contains("rolled back"), "{out}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_failed_save_does_not_restore_the_day_over_a_part_named_for_that_day() {
         let dir = workspace("daycollide");
         fs::create_dir_all(dir.join("scripts")).unwrap();
@@ -1218,5 +1330,89 @@ mod hardening_tests {
         assert_eq!(fs::read_to_string(&part).unwrap(), before_part);
         assert_eq!(fs::read_to_string(&day).unwrap(), before_day);
         let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn supersede_and_day_append_share_the_failing_gate() {
+        let dir = workspace("other-writers");
+        let repo = Repo::new(&dir);
+        let memory = fs::read(dir.join("MEMORY.md")).unwrap();
+        let day = dir.join("memory/2026-11-13.md");
+        fs::write(
+            dir.join("scripts/check-memory-index.sh"),
+            "#!/bin/sh\necho refused >&2\nexit 1\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(
+                dir.join("scripts/check-memory-index.sh"),
+                fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+        }
+        assert!(repo
+            .supersede(
+                "An existing row",
+                "Replacement.",
+                "2026-11-13",
+                "docs/memory-details/01.md"
+            )
+            .is_err());
+        assert!(repo.append_day("2026-11-13", "A day line.").is_err());
+        assert_eq!(fs::read(dir.join("MEMORY.md")).unwrap(), memory);
+        assert!(!day.exists());
+        fs::remove_file(dir.join("scripts/check-memory-index.sh")).unwrap();
+        assert!(repo
+            .supersede(
+                "An existing row",
+                "Replacement.",
+                "2026-11-13",
+                "docs/memory-details/01.md"
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("missing"));
+        assert!(repo
+            .append_day("2026-11-13", "A day line.")
+            .unwrap_err()
+            .to_string()
+            .contains("missing"));
+        assert_eq!(fs::read(dir.join("MEMORY.md")).unwrap(), memory);
+        assert!(!day.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_missing_validator_reports_not_checked_and_refuses_the_save() {
+        let dir = workspace("missing-gate");
+        fs::remove_file(dir.join("scripts/check-memory-index.sh")).unwrap();
+        let repo = Repo::new(&dir);
+        let memory = std::fs::read(dir.join("MEMORY.md")).unwrap();
+        let before = std::process::Command::new("find")
+            .arg(".")
+            .current_dir(&dir)
+            .output();
+        let result = repo.save_checked(
+            "A fact.",
+            "2026-11-13",
+            "docs/memory-details/01.md",
+            None,
+            Some("01.md"),
+            Some("slug"),
+            Some("detail"),
+        );
+        let err = result.expect_err("a missing validator must not be skipped");
+        assert!(err.to_string().contains("not checked"), "{err}");
+        assert_eq!(std::fs::read(dir.join("MEMORY.md")).unwrap(), memory);
+        assert!(!dir.join("docs/memory-details/01.md").exists());
+        let after = std::process::Command::new("find")
+            .arg(".")
+            .current_dir(&dir)
+            .output();
+        if let (Ok(before), Ok(after)) = (before, after) {
+            assert_eq!(before.stdout, after.stdout);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

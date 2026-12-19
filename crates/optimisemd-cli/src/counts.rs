@@ -183,7 +183,7 @@ pub fn write(root: &Path, want: &str) -> Result<i32, Box<dyn Error>> {
         None => "",
     };
     let body = format!("{head}{MARKER}\n{want}\n{END}\n{tail}");
-    optimisemd_core::write_atomic(&root.join(DOC), &body)?;
+    optimisemd_core::Repo::new(root).write_checked(DOC, &body)?;
     println!("wrote the measured block");
     Ok(0)
 }
@@ -197,6 +197,13 @@ pub fn run(root: &Path, do_write: bool) -> Result<i32, Box<dyn Error>> {
     } else {
         check(root, &want)
     }
+}
+
+/// Check the generated block against the tree, as the shared memory check does.
+pub fn check_current(root: &Path) -> Result<i32, Box<dyn Error>> {
+    let counts = measure(root);
+    let (agent, user) = store_usage();
+    check(root, &block_line(&counts, &agent, &user, &today()?))
 }
 
 #[cfg(test)]
@@ -240,6 +247,13 @@ mod tests {
             "step \"a\" x\nadvisory_step \"b\" y\nnotstep \"c\"\n",
         )
         .unwrap();
+        let checker = dir.join("scripts/check-memory-index.sh");
+        fs::write(&checker, "#!/usr/bin/env bash\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&checker, fs::Permissions::from_mode(0o755)).unwrap();
+        }
         dir
     }
 
@@ -280,6 +294,26 @@ mod tests {
             check(&dir, &good.replace("3 fact rows", "4 fact rows")).unwrap(),
             1
         );
+    }
+
+    #[test]
+    fn the_shared_check_rejects_a_stale_generated_count() {
+        let dir = fixture();
+        fs::write(
+            dir.join("MEMORY.md"),
+            "# MEMORY.md\n\n## Subject facts\n- **A.** (2026-01-01) — `docs/memory-details/01-a.md`\n- **B.** (2026-01-02) — `docs/memory-details/01-a.md`\n- **C.** (2026-01-03) — `docs/memory-details/01-a.md`\n- **D.** (2026-01-04) — `docs/memory-details/02-b.md`\n",
+        )
+        .unwrap();
+        let (agent, user) = store_usage();
+        let good = block_line(&measure(&dir), &agent, &user, &today().unwrap());
+        fs::write(dir.join(DOC), doc_with(&good)).unwrap();
+        let args = || crate::Cmd::Check {
+            targets: Vec::new(),
+            selftest: false,
+        };
+        assert_eq!(crate::run(&dir, args()).unwrap(), 0);
+        fs::write(dir.join("docs/runbooks/r2.md"), "# another runbook\n").unwrap();
+        assert_eq!(crate::run(&dir, args()).unwrap(), 1);
     }
 
     #[test]

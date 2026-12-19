@@ -170,8 +170,71 @@ fn promote_dry_run_writes_nothing_and_records_no_audit() {
 }
 
 #[test]
+fn promotion_commits_after_one_workspace_check() {
+    if !optimisemd_core::util::shell_available() {
+        return no_shell("promotion through the workspace checker");
+    }
+    let root = temp("promote-commit");
+    let home = temp("promote-commit-home");
+    fs::create_dir_all(root.join("docs/memory-details")).unwrap();
+    fs::create_dir_all(root.join("memory")).unwrap();
+    fs::create_dir_all(root.join("scripts")).unwrap();
+    fs::write(
+        root.join("docs/memory-details/01.md"),
+        "# Memory details — 01\n\n### §test-subject — a longer note\n\nLong form.\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("MEMORY.md"),
+        "# MEMORY.md\n\n## Subject facts\n- **A quiet row.** (2020-01-01) — `docs/memory-details/01.md`\n- **A fresh row.** (2099-11-13) — `docs/memory-details/01.md`\n",
+    )
+    .unwrap();
+    // The first check accepts the committed contents. A second check (or a later external
+    // editor) must not be able to undo that commit by restoring a stale backup.
+    let seen = home.join("first-check-passed");
+    let count = home.join("check-count");
+    let gate = root.join("scripts/check-memory-index.sh");
+    fs::write(
+        &gate,
+        format!(
+            "#!/usr/bin/env bash\nif [ -e '{}' ]; then exit 1; fi\n: > '{}'\nprintf x >> '{}'\nexit 0\n",
+            seen.display(),
+            seen.display(),
+            count.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&gate, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let out = run(&root, &home, &["promote", "--apply", "--days", "180"]);
+    assert!(
+        out.status.success(),
+        "the checked promotion must stand: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read_to_string(&count).unwrap(), "x", "one check only");
+    let memory = fs::read_to_string(root.join("MEMORY.md")).unwrap();
+    assert!(!memory.contains("A quiet row."), "{memory}");
+    let log = fs::read_to_string(root.join("memory/logs/repo-writes.log")).unwrap_or_default();
+    assert!(log.contains("promote-apply applied"), "{log}");
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
 fn the_reports_skip_transcripts_from_another_workspace() {
     let root = temp("contam");
+    fs::create_dir_all(root.join("scripts")).unwrap();
+    let checker = root.join("scripts/check-memory-index.sh");
+    fs::write(&checker, "#!/usr/bin/env bash\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&checker, fs::Permissions::from_mode(0o755)).unwrap();
+    }
     let home = temp("contam-home");
     fs::create_dir_all(root.join("docs")).unwrap();
     // Two roots can map to the same session folder name; a transcript that records its workspace
@@ -218,6 +281,14 @@ fn the_reports_skip_transcripts_from_another_workspace() {
 #[test]
 fn the_reports_agree_on_a_session_whose_events_start_late() {
     let root = temp("parity");
+    fs::create_dir_all(root.join("scripts")).unwrap();
+    let checker = root.join("scripts/check-memory-index.sh");
+    fs::write(&checker, "#!/usr/bin/env bash\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&checker, fs::Permissions::from_mode(0o755)).unwrap();
+    }
     let home = temp("parity-home");
     fs::create_dir_all(root.join("docs")).unwrap();
     let mut body = String::new();

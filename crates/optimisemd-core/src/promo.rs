@@ -551,31 +551,25 @@ impl Promoter {
         );
         let backup = self.root.join("memory/logs").join(&stamp);
         fs::create_dir_all(&backup)?;
-        let mut backed: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let memory_before = fs::read_to_string(self.root.join("MEMORY.md"))?;
         let mut body = initial_body.to_string();
         let today = today_local();
         let mut applied: Vec<String> = Vec::new();
-        let run = || -> Result<(), PromoError> {
-            if backed.insert("MEMORY.md".to_string()) {
-                let dst = backup.join("MEMORY.md");
-                fs::copy(self.root.join("MEMORY.md"), &dst)?;
-            }
+        // rel -> (bytes read before staging, fully staged text). Nothing is written while parsing.
+        let mut parts: std::collections::BTreeMap<String, (String, String)> =
+            std::collections::BTreeMap::new();
+        let staged = (|| -> Result<(), PromoError> {
             for row in demote {
                 let part_rel = row.pointer.clone();
                 let part_path = self.root.join(&part_rel);
-                let mut part = if part_path.exists() {
-                    fs::read_to_string(&part_path)?
-                } else {
-                    continue;
-                };
-                // One pristine copy per file, before its first change, restored by this relative path.
-                if backed.insert(part_rel.clone()) {
-                    let dst = backup.join(&part_rel);
-                    if let Some(dir) = dst.parent() {
-                        fs::create_dir_all(dir)?;
+                if !parts.contains_key(&part_rel) {
+                    if !part_path.exists() {
+                        continue;
                     }
-                    fs::copy(&part_path, &dst)?;
+                    let text = fs::read_to_string(&part_path)?;
+                    parts.insert(part_rel.clone(), (text.clone(), text));
                 }
+                let part = &mut parts.get_mut(&part_rel).unwrap().1;
                 if !part.contains(DEMOTED_HEADING) {
                     if !part.ends_with('\n') {
                         part.push('\n');
@@ -589,7 +583,6 @@ impl Promoter {
                 );
                 part.push_str(&moved);
                 part.push('\n');
-                crate::util::write_atomic(&part_path, &part)?;
                 // Remove the row's own line, and nothing else.
                 let mut out: Vec<&str> = Vec::new();
                 let mut removed = false;
@@ -609,16 +602,62 @@ impl Promoter {
                 body.push('\n');
                 applied.push(format!("{part_rel}: {moved}"));
             }
-            crate::util::write_atomic(&self.root.join("MEMORY.md"), &body)?;
-            applied.extend(promoted);
             Ok(())
+        })();
+        let mut backed: std::collections::HashSet<String> = std::collections::HashSet::new();
+        backed.insert("MEMORY.md".to_string());
+        backed.extend(parts.keys().cloned());
+        let rels: Vec<String> = backed.into_iter().collect();
+        let fail = |root: &std::path::Path, rels: &[String], status: &str, e: PromoError| {
+            let _ = crate::audit::record(root, "promote-apply", status, rels);
+            Err(e)
         };
-        if let Err(e) = run() {
-            let rels: Vec<String> = backed.iter().cloned().collect();
-            let _ = crate::util::restore_backup(&self.root, &backup, &rels);
-            let _ = crate::audit::record(&self.root, "promote-apply", "rolled-back", &rels);
-            return Err(e);
+        if let Err(e) = staged {
+            return fail(&self.root, &rels, "rolled-back", e);
         }
+        let prepared = (|| -> Result<(), PromoError> {
+            fs::copy(self.root.join("MEMORY.md"), backup.join("MEMORY.md"))?;
+            for rel in parts.keys() {
+                let dst = backup.join(rel);
+                if let Some(dir) = dst.parent() {
+                    fs::create_dir_all(dir)?;
+                }
+                fs::copy(self.root.join(rel), dst)?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = prepared {
+            return fail(&self.root, &rels, "rolled-back", e);
+        }
+        let mut changes = Vec::new();
+        for (rel, (before, after)) in &parts {
+            changes.push(crate::txn::Change {
+                path: self.root.join(rel),
+                before: Some(before.as_bytes().to_vec()),
+                after: Some(after.as_bytes().to_vec()),
+            });
+        }
+        changes.push(crate::txn::Change {
+            path: self.root.join("MEMORY.md"),
+            before: Some(memory_before.into_bytes()),
+            after: Some(body.into_bytes()),
+        });
+        let gate = || {
+            crate::repo::Repo::new(&self.root)
+                .check_workspace()
+                .map_err(|e| e.to_string())
+        };
+        if let Err(e) = crate::txn::apply_at(&self.root, changes, gate) {
+            return fail(
+                &self.root,
+                &rels,
+                e.rollback_status(),
+                PromoError::Repo(crate::repo::RepoError::Invalid(
+                    e.operation_failure("checked write"),
+                )),
+            );
+        }
+        applied.extend(promoted);
         Ok((applied, backup))
     }
 }
@@ -626,6 +665,18 @@ impl Promoter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn passing_checker(dir: &std::path::Path) {
+        let scripts = dir.join("scripts");
+        fs::create_dir_all(&scripts).unwrap();
+        let path = scripts.join("check-memory-index.sh");
+        fs::write(&path, "#!/usr/bin/env bash\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
 
     fn fixture(tag: &str) -> PathBuf {
         let dir =
@@ -644,6 +695,7 @@ mod tests {
         )
         .unwrap();
         fs::write(dir.join("MEMORY.md"), "# MEMORY.md\n\n## Read these first\n- **A protected row.** (2020-01-01) — `docs/memory-details/01.md`\n\n## Subject facts\n- **A quiet row.** (2020-01-01) — `docs/memory-details/01.md`\n- **A fresh row.** (2026-11-13) — `docs/memory-details/01.md`\n- **A runbook row.** (2020-01-01) — `docs/runbooks/memory.md`\n").unwrap();
+        passing_checker(&dir);
         dir
     }
 
@@ -689,6 +741,39 @@ mod tests {
             log.contains("promote-apply rolled-back"),
             "the rollback must be audited: {log}"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_checker_restores_every_promotion_target_and_leaves_no_pending_write() {
+        let dir = fixture("apply-checker-fails");
+        let rows = vec![Row {
+            section: "Subject facts".into(),
+            text: "A quiet row.".into(),
+            date: "2020-01-01".into(),
+            pointer: "docs/memory-details/01.md".into(),
+        }];
+        let body = fs::read_to_string(dir.join("MEMORY.md")).unwrap();
+        let part = fs::read_to_string(dir.join("docs/memory-details/01.md")).unwrap();
+        let checker = dir.join("scripts/check-memory-index.sh");
+        fs::write(&checker, "#!/usr/bin/env bash\nexit 1\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&checker, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let out = Promoter::new(&dir).apply_rows(&body, &rows, Vec::new());
+        assert!(out.is_err(), "the failed check must refuse the promotion");
+        assert_eq!(fs::read_to_string(dir.join("MEMORY.md")).unwrap(), body);
+        assert_eq!(
+            fs::read_to_string(dir.join("docs/memory-details/01.md")).unwrap(),
+            part
+        );
+        assert!(!dir
+            .join("memory/logs/.optimisemd-pending-txn.json")
+            .exists());
+        let log = fs::read_to_string(dir.join("memory/logs/repo-writes.log")).unwrap_or_default();
+        assert!(log.contains("promote-apply rolled-back"), "{log}");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -838,6 +923,7 @@ mod tests {
              \nA deliberate blank block ends here.\n",
         )
         .unwrap();
+        passing_checker(&dir);
         dir
     }
 

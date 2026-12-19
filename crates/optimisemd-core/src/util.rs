@@ -13,11 +13,18 @@ use std::path::Path;
 #[cfg(test)]
 thread_local! {
     static FAIL_AFTER_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static ABORT_AFTER_WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Write a file the crash-safe way: a temp file beside the target, flushed to disk, then renamed
 /// over it. A crash or a full disk leaves either the old file or the new one — never a truncated one.
 pub fn write_atomic(path: &Path, body: &str) -> std::io::Result<()> {
+    write_atomic_bytes(path, body.as_bytes())
+}
+
+/// The same atomic replacement for content that is not text (for example, bytes restored from a
+/// transaction journal). Journal recovery must not lose a non-UTF-8 original.
+pub fn write_atomic_bytes(path: &Path, body: &[u8]) -> std::io::Result<()> {
     let dir = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
         _ => std::path::PathBuf::from("."),
@@ -32,7 +39,7 @@ pub fn write_atomic(path: &Path, body: &str) -> std::io::Result<()> {
     // otherwise leave a stray `.tmp-` file beside the target (the prune only runs once a day).
     let written = (|| -> std::io::Result<()> {
         let mut f = fs::File::create(&tmp)?;
-        f.write_all(body.as_bytes())?;
+        f.write_all(body)?;
         // A test hook, not behaviour: an unwritable disk and a failing sync look the same to the
         // cleanup path, and no test can make a real disk fail on demand.
         #[cfg(test)]
@@ -55,7 +62,30 @@ pub fn write_atomic(path: &Path, body: &str) -> std::io::Result<()> {
             let _ = d.sync_all();
         }
     }
+    #[cfg(test)]
+    {
+        let remaining = ABORT_AFTER_WRITES.with(|n| n.get());
+        if remaining > 0 {
+            ABORT_AFTER_WRITES.with(|n| n.set(remaining - 1));
+            if remaining == 1 {
+                // Die after the renamed file is on disk, without running rollback or cleanup.
+                std::process::abort();
+            }
+        }
+    }
     Ok(())
+}
+
+/// Abort the test process after this thread's Nth successful atomic write, including the journal.
+#[cfg(test)]
+pub(crate) fn abort_after_atomic_writes(n: usize) {
+    ABORT_AFTER_WRITES.with(|count| count.set(n));
+}
+
+/// Make the next atomic write in this test thread fail after its temporary file exists.
+#[cfg(test)]
+pub(crate) fn fail_next_write() {
+    FAIL_AFTER_WRITE.with(|f| f.set(true));
 }
 
 /// Whether this host can run a workspace shell script at all. The shell-dependent tests ask this

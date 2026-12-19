@@ -252,10 +252,6 @@ pub fn add(root: &Path, a: AddArgs) -> Result<i32, Box<dyn Error>> {
     }
     writes.push((index.clone(), index_after, Some(index_before)));
 
-    // Write, gate, roll back — one transaction over every touched file.
-    for (p, after, _) in &writes {
-        optimisemd_core::write_atomic(p, after)?;
-    }
     let touched: Vec<String> = writes
         .iter()
         .map(|(p, _, _)| {
@@ -265,48 +261,35 @@ pub fn add(root: &Path, a: AddArgs) -> Result<i32, Box<dyn Error>> {
                 .to_string()
         })
         .collect();
-    let mut ok = true;
-    let mut why = String::new();
-    for script in [
-        "scripts/check-context-files.sh",
-        "scripts/check-memory-index.sh",
-    ] {
-        match optimisemd_core::util::run_script(&root.join(script), root) {
-            Ok(o) if o.status.success() => {}
-            Ok(o) => {
-                ok = false;
-                why = format!("{script} exited {}", o.status);
-                for l in String::from_utf8_lossy(&o.stdout)
-                    .lines()
-                    .filter(|l| l.contains("FAIL"))
-                    .take(5)
-                {
-                    eprintln!("{l}");
-                }
-            }
-            Err(e) => {
-                ok = false;
-                why = format!("{script} could not run: {e}");
-            }
+    let changes: Vec<_> = writes
+        .iter()
+        .map(|(p, after, before)| optimisemd_core::txn::Change {
+            path: p.clone(),
+            before: before.as_ref().map(|b| b.as_bytes().to_vec()),
+            after: Some(after.as_bytes().to_vec()),
+        })
+        .collect();
+    let result = optimisemd_core::txn::apply_at(root, changes, || {
+        let ctx =
+            optimisemd_core::util::run_script(&root.join("scripts/check-context-files.sh"), root)
+                .map_err(|e| format!("check-context-files.sh could not run: {e}"))?;
+        if !ctx.status.success() {
+            return Err(format!("check-context-files.sh exited {}", ctx.status));
         }
-        if !ok {
-            break;
-        }
-    }
-    if !ok {
-        for (p, _, before) in &writes {
-            match before {
-                Some(b) => optimisemd_core::write_atomic(p, b)?,
-                None => {
-                    let _ = fs::remove_file(p);
-                }
-            }
-        }
-        let _ = optimisemd_core::audit::record(root, "lesson", "rolled-back", &touched);
-        return Err(format!(
-            "the gates failed ({why}); every file was restored — no lesson was recorded"
-        )
-        .into());
+        optimisemd_core::Repo::new(root)
+            .check_workspace()
+            .map_err(|e| e.to_string())
+    });
+    if let Err(e) = result {
+        let _ = optimisemd_core::audit::record(root, "lesson", e.rollback_status(), &touched);
+        let message = if matches!(e, optimisemd_core::txn::Error::Rollback(_)) {
+            format!(
+                "the gates failed ({e}); the rollback is incomplete and the pending record was kept — check the files before retrying"
+            )
+        } else {
+            format!("the gates failed ({e}); every file was restored — no lesson was recorded")
+        };
+        return Err(message.into());
     }
     let _ = optimisemd_core::audit::record(root, "lesson", "applied", &touched);
     if created {

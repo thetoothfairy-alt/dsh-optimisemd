@@ -42,6 +42,8 @@ test('memory_save writes the row, the part section and the day line', async () =
   const dir = mkdtempSync(join(tmpdir(), 'optimisemd-save-'))
   try {
     mkdirSync(join(dir, 'docs/memory-details'), { recursive: true })
+    mkdirSync(join(dir, 'scripts'), { recursive: true })
+    writeFileSync(join(dir, 'scripts/check-memory-index.sh'), '#!/bin/sh\nexit 0\n', { mode: 0o755 })
     writeFileSync(join(dir, 'MEMORY.md'), '# MEMORY.md\n\n## Subject facts\n- **An old row.** (2026-01-01) — `docs/memory-details/01.md`\n')
     const exec = { signal: { throwIfAborted() {} }, agent: { session: { id: 's1', header: { cwd: dir, agentPreset: '' } } } }
     const out = await executeRepoAction(RepoWriter, { text: 'A saved fact.', pointer: 'docs/memory-details/02.md', part: '02.md', slug: 'saved-fact', detail: 'Long form.' }, exec)

@@ -291,11 +291,6 @@ pub fn add(root: &Path, a: AddArgs) -> Result<i32, Box<dyn Error>> {
         Some(index_before.clone()),
     ));
 
-    // One transaction over every touched file: a landmine whose entry landed without its
-    // reproduction (or the reverse) is a half-recorded trap.
-    for (p, after, _) in &writes {
-        optimisemd_core::write_atomic(p, after)?;
-    }
     let touched: Vec<String> = writes
         .iter()
         .map(|(p, _, _)| {
@@ -305,32 +300,35 @@ pub fn add(root: &Path, a: AddArgs) -> Result<i32, Box<dyn Error>> {
                 .to_string()
         })
         .collect();
-    let check =
-        optimisemd_core::util::run_script(&root.join("scripts/check-context-files.sh"), root);
-    let ok = matches!(&check, Ok(o) if o.status.success());
-    if !ok {
-        for (p, _, before) in &writes {
-            match before {
-                Some(b) => optimisemd_core::write_atomic(p, b)?,
-                None => {
-                    let _ = fs::remove_file(p);
-                }
-            }
+    let changes: Vec<_> = writes
+        .iter()
+        .map(|(p, after, before)| optimisemd_core::txn::Change {
+            path: p.clone(),
+            before: before.as_ref().map(|b| b.as_bytes().to_vec()),
+            after: Some(after.as_bytes().to_vec()),
+        })
+        .collect();
+    let result = optimisemd_core::txn::apply_at(root, changes, || {
+        let ctx =
+            optimisemd_core::util::run_script(&root.join("scripts/check-context-files.sh"), root)
+                .map_err(|e| format!("the guard could not run: {e}"))?;
+        if !ctx.status.success() {
+            return Err(format!("check-context-files.sh exited {}", ctx.status));
         }
-        // Say WHY the guard failed: a rolled-back save whose message hides the cause sends the next
-        // session hunting blind.
-        let (why, out) = match &check {
-            Ok(o) => (
-                format!("exit {}", o.status),
-                String::from_utf8_lossy(&o.stdout).into_owned(),
-            ),
-            Err(e) => (format!("the guard could not run: {e}"), String::new()),
+        optimisemd_core::Repo::new(root)
+            .check_workspace()
+            .map_err(|e| e.to_string())
+    });
+    if let Err(e) = result {
+        let _ = optimisemd_core::audit::record(root, "landmine", e.rollback_status(), &touched);
+        let message = if matches!(e, optimisemd_core::txn::Error::Rollback(_)) {
+            format!(
+                "the gates failed ({e}); the rollback is incomplete and the pending record was kept — check the files before retrying"
+            )
+        } else {
+            format!("the gates failed ({e}); every file was restored — no landmine was recorded")
         };
-        for l in out.lines().filter(|l| l.contains("FAIL")).take(5) {
-            eprintln!("{l}");
-        }
-        let _ = optimisemd_core::audit::record(root, "landmine", "rolled-back", &touched);
-        return Err(format!("the context guard failed ({why}); every file was restored").into());
+        return Err(message.into());
     }
     let _ = optimisemd_core::audit::record(root, "landmine", "applied", &touched);
     match &created {
@@ -379,6 +377,11 @@ mod tests {
         )
         .unwrap();
         fs::write(dir.join("MEMORY.md"), "# MEMORY.md\n").unwrap();
+        fs::write(
+            dir.join("scripts/check-memory-index.sh"),
+            "#!/usr/bin/env bash\nexit 0\n",
+        )
+        .unwrap();
         let guard = dir.join("scripts/check-context-files.sh");
         fs::write(&guard, "#!/usr/bin/env bash\nexit 0\n").unwrap();
         #[cfg(unix)]

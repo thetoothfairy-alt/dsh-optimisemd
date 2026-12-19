@@ -1,5 +1,5 @@
 // The addon is the whole mechanism: caps, unique-match, audit, snapshot visibility.
-import { existsSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, chmodSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -28,6 +28,13 @@ test('add, usage, snapshot and query round-trip', () => {
   }
 })
 
+const installGate = (dir) => {
+  mkdirSync(join(dir, 'scripts'), { recursive: true })
+  const gate = join(dir, 'scripts', 'check-memory-index.sh')
+  writeFileSync(gate, '#!/bin/sh\nexit 0\n')
+  chmodSync(gate, 0o755)
+}
+
 test('the Rust addon supplies the tool defaults', () => {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-optimisemd-default-'))
   try {
@@ -37,8 +44,8 @@ test('the Rust addon supplies the tool defaults', () => {
     assert.equal(hit.track, 'agent')
     assert.equal(hit.scope, 'workspace')
 
-    // No scripts/ gate here: the subject is the addon's defaults, and a gate needs a workspace shell
-    // (the Windows runner's `bash` is the WSL stub with no distro installed).
+    // A save is checked: this fixture supplies a successful gate.
+    installGate(dir)
     mkdirSync(join(dir, 'docs/memory-details'), { recursive: true })
     writeFileSync(
       join(dir, 'MEMORY.md'),
@@ -68,6 +75,8 @@ test('the save date is computed in Rust and caller dates are calendar-checked', 
   // `date` command on PATH; that surface is gone by construction, so the stub is gone too.)
   const dir = mkdtempSync(join(tmpdir(), 'dsh-optimisemd-baddate-'))
   try {
+    installGate(dir)
+    mkdirSync
     mkdirSync(join(dir, 'docs/memory-details'), { recursive: true })
     writeFileSync(join(dir, 'MEMORY.md'), '# MEMORY.md\n\n## Subject facts\n- **An existing row.** (2026-01-01) — `docs/memory-details/01.md`\n')
     const attempt = (dateArg) => {
@@ -158,6 +167,7 @@ test('a workspace entry is invisible in another workspace', () => {
 test('save_checked refuses a caller date that is not a real calendar day', () => {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-optimisemd-baddate-'))
   try {
+    installGate(dir)
     mkdirSync(join(dir, 'docs/memory-details'), { recursive: true })
     writeFileSync(join(dir, 'MEMORY.md'), '# MEMORY.md\n\n## Subject facts\n')
     const rw = new RepoWriter(dir)

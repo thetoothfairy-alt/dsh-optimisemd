@@ -287,7 +287,7 @@ pub fn run(root: &Path, args: SlimArgs) -> Result<i32, Box<dyn Error>> {
         rows.len(), fmt(split), fmt(inplace), fmt(growth)
     ));
     fs::create_dir_all(root.join("docs"))?;
-    optimisemd_core::write_atomic(&root.join("docs/md-slimming-report.md"), &out)?;
+    optimisemd_core::Repo::new(root).write_checked("docs/md-slimming-report.md", &out)?;
     println!("{line}");
     println!(
         "cut in place {} chars · moved into parts {} · grown {} chars",
