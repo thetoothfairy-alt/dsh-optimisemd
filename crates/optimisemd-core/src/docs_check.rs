@@ -44,6 +44,7 @@ pub fn check(root: &Path) -> Vec<Issue> {
     for (absolute, relative) in collect_markdown(root) {
         checker.check_file(&absolute, &relative);
     }
+    check_section_indexes(root, &mut checker.issues);
     // Lifecycle metadata is part of the same gate: active documents must not carry an
     // unknown status, malformed successor, cycle, retired target or missing successor.
     checker.issues.extend(
@@ -104,6 +105,35 @@ impl<'a> Checker<'a> {
         }
         if rel == "docs/lesson-details.md" {
             self.check_lessons(&rel, &src);
+        }
+        let headings = heading_entries(&mask_fences(&src));
+        let mut occurrences: HashMap<&str, Vec<usize>> = HashMap::new();
+        for heading in &headings {
+            occurrences
+                .entry(&heading.anchor)
+                .or_default()
+                .push(heading.line);
+        }
+        for heading in &headings {
+            let lines = &occurrences[heading.anchor.as_str()];
+            if lines.len() < 2 {
+                continue;
+            }
+            let others: Vec<_> = lines
+                .iter()
+                .filter(|line| **line != heading.line)
+                .map(|line| format!("line {line}"))
+                .collect();
+            self.push(
+                &rel,
+                heading.line,
+                "duplicate-anchor",
+                format!(
+                    "heading anchor '{}' also occurs at {}",
+                    heading.anchor,
+                    others.join(", ")
+                ),
+            );
         }
     }
 
@@ -575,10 +605,17 @@ fn heading_anchor(text: &str) -> String {
     anchor
 }
 
-/// Count GitHub-like anchors from ATX headings in already fence-masked source.
-fn heading_anchor_counts(fenced: &str) -> HashMap<String, usize> {
-    let mut counts = HashMap::new();
-    for line in fenced.split('\n') {
+struct HeadingEntry {
+    line: usize,
+    level: usize,
+    text: String,
+    anchor: String,
+}
+
+/// Extract ATX headings from already fence-masked source without assigning GitHub's collision suffixes.
+fn heading_entries(fenced: &str) -> Vec<HeadingEntry> {
+    let mut headings = Vec::new();
+    for (index, line) in fenced.split('\n').enumerate() {
         let bare = line.strip_suffix('\r').unwrap_or(line);
         let trimmed = bare.trim_start_matches(' ');
         if bare.len() - trimmed.len() > 3 {
@@ -603,10 +640,291 @@ fn heading_anchor_counts(fenced: &str) -> HashMap<String, usize> {
         }
         let anchor = heading_anchor(text);
         if !anchor.is_empty() {
-            *counts.entry(anchor).or_insert(0) += 1;
+            headings.push(HeadingEntry {
+                line: index + 1,
+                level: hashes,
+                text: text.to_string(),
+                anchor,
+            });
         }
     }
+    headings
+}
+
+/// Count GitHub-like anchors from ATX headings in already fence-masked source.
+fn heading_anchor_counts(fenced: &str) -> HashMap<String, usize> {
+    let mut counts = HashMap::new();
+    for heading in heading_entries(fenced) {
+        *counts.entry(heading.anchor).or_insert(0) += 1;
+    }
     counts
+}
+
+struct SectionRow {
+    line: usize,
+    token: String,
+    path: Option<String>,
+}
+
+struct SectionHeading {
+    line: usize,
+    token: String,
+    path: String,
+}
+
+fn generated_section_token(text: &str) -> Option<String> {
+    let token = text.trim().strip_prefix('§')?;
+    let end = token
+        .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '-' || ch == '_'))
+        .unwrap_or(token.len());
+    if end == 0 {
+        return None;
+    }
+    let rest = &token[end..];
+    if !rest.is_empty() && !rest.starts_with(char::is_whitespace) && !rest.starts_with('—') {
+        return None;
+    }
+    Some(format!("§{}", &token[..end]))
+}
+
+fn backticked_path(cell: &str, prefix: &str) -> Option<String> {
+    let mut parts = cell.split('`');
+    while let Some(_outside) = parts.next() {
+        let code = parts.next()?;
+        let code = code.trim();
+        if code.starts_with(prefix) && code.ends_with(".md") {
+            return Some(code.to_string());
+        }
+    }
+    None
+}
+
+fn section_rows(src: &str, prefix: &str) -> Vec<SectionRow> {
+    let mut rows = Vec::new();
+    for (index, line) in mask_fences(src).split('\n').enumerate() {
+        let Some(cells) = split_table_cells(line) else {
+            continue;
+        };
+        let Some(first) = cells.first() else {
+            continue;
+        };
+        let token = strip_token_wrappers(first);
+        if generated_section_token(&token).as_deref() != Some(token.as_str()) {
+            continue;
+        }
+        let path = cells
+            .iter()
+            .skip(1)
+            .find_map(|cell| backticked_path(cell, prefix));
+        rows.push(SectionRow {
+            line: index + 1,
+            token,
+            path,
+        });
+    }
+    rows
+}
+
+fn generated_headings(root: &Path, prefix: &str, rules: bool) -> Vec<SectionHeading> {
+    let mut headings = Vec::new();
+    for (absolute, relative) in collect_markdown(root) {
+        let rel = relative_display(&relative);
+        if !rel.starts_with(prefix) {
+            continue;
+        }
+        let Ok(src) = fs::read_to_string(absolute) else {
+            continue;
+        };
+        for heading in heading_entries(&mask_fences(&src)) {
+            if heading.level != 3 {
+                continue;
+            }
+            let token = if rules {
+                let id = heading.text.trim();
+                if !is_rule_id(id) {
+                    continue;
+                }
+                format!("§{}", id.to_ascii_lowercase())
+            } else {
+                let Some(token) = generated_section_token(&heading.text) else {
+                    continue;
+                };
+                token
+            };
+            headings.push(SectionHeading {
+                line: heading.line,
+                token,
+                path: rel.clone(),
+            });
+        }
+    }
+    headings
+}
+
+fn registered_rules(root: &Path) -> Vec<(usize, String)> {
+    let Ok(src) = fs::read_to_string(root.join("docs/RULES.md")) else {
+        return Vec::new();
+    };
+    let mut rules = Vec::new();
+    let fenced = mask_fences(&src);
+    for (index, line) in mask_inline_code(&fenced).split('\n').enumerate() {
+        let Some(cells) = split_table_cells(line) else {
+            continue;
+        };
+        let Some(first) = cells.first() else {
+            continue;
+        };
+        if !is_rule_id(first) {
+            continue;
+        }
+        let id = strip_token_wrappers(first);
+        if is_rule_id(&id) {
+            rules.push((index + 1, id));
+        }
+    }
+    rules
+}
+
+fn check_section_indexes(root: &Path, issues: &mut Vec<Issue>) {
+    for (index, prefix, rules) in [
+        ("MEMORY.md", "docs/memory-details/", false),
+        ("docs/lesson-details.md", "docs/lessons/", false),
+        ("docs/rules-evidence.md", "docs/rules-evidence/", true),
+    ] {
+        let headings = generated_headings(root, prefix, rules);
+        let index_exists = root.join(index).is_file();
+        let rows = if index_exists {
+            fs::read_to_string(root.join(index))
+                .map(|src| section_rows(&src, prefix))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let registered = if rules {
+            registered_rules(root)
+        } else {
+            Vec::new()
+        };
+        let code = if rules {
+            "rule-index"
+        } else if index == "MEMORY.md" {
+            "memory-index"
+        } else {
+            "lesson-index"
+        };
+        if rows.is_empty() {
+            // An absent or empty index is one problem, not one problem per section or rule.
+            if !headings.is_empty() || (rules && !registered.is_empty()) {
+                issues.push(Issue {
+                    path: index.to_string(),
+                    line: 1,
+                    code: code.to_string(),
+                    message: format!(
+                        "{} has no section rows for the generated {} sections",
+                        index,
+                        if rules {
+                            "rule evidence"
+                        } else if index == "MEMORY.md" {
+                            "memory detail"
+                        } else {
+                            "lesson"
+                        }
+                    ),
+                });
+            }
+            continue;
+        }
+        // Legacy stores can use other heading levels or hand-written sections. Only a store
+        // that has adopted generated `###` sections opts into the heading-to-row cross-check.
+        if headings.is_empty() {
+            if rules {
+                for (line, id) in &registered {
+                    let token = format!("§{}", id.to_ascii_lowercase());
+                    if !rows.iter().any(|row| row.token == token) {
+                        issues.push(Issue {
+                            path: "docs/RULES.md".to_string(),
+                            line: *line,
+                            code: code.to_string(),
+                            message: format!(
+                                "{} is registered in docs/RULES.md but has no row in docs/rules-evidence.md",
+                                id
+                            ),
+                        });
+                    }
+                }
+            }
+            continue;
+        }
+        for heading in &headings {
+            let has_row = rows.iter().any(|row| row.token == heading.token);
+            // A wrong destination is reported once, on its index row. Only a section with no
+            // row at all is reported on the section itself.
+            if !has_row {
+                issues.push(Issue {
+                    path: heading.path.clone(),
+                    line: heading.line,
+                    code: code.to_string(),
+                    message: format!(
+                        "section {} has no row naming {} in {}",
+                        heading.token, heading.path, index
+                    ),
+                });
+            }
+        }
+        for row in &rows {
+            let matching: Vec<_> = headings
+                .iter()
+                .filter(|heading| heading.token == row.token)
+                .collect();
+            if matching
+                .iter()
+                .any(|heading| row.path.as_deref() == Some(heading.path.as_str()))
+            {
+                continue;
+            }
+            let message = if let Some(path) = &row.path {
+                let locations: Vec<_> = matching.iter().map(|h| h.path.as_str()).collect();
+                format!(
+                    "{} row points to {}, but that file has no matching ### heading for {} (found in: {})",
+                    row.token,
+                    path,
+                    row.token,
+                    if locations.is_empty() {
+                        "no active section".to_string()
+                    } else {
+                        locations.join(", ")
+                    }
+                )
+            } else {
+                format!(
+                    "{} row has no backticked destination under {}",
+                    row.token, prefix
+                )
+            };
+            issues.push(Issue {
+                path: index.to_string(),
+                line: row.line,
+                code: code.to_string(),
+                message,
+            });
+        }
+        if rules {
+            for (line, id) in &registered {
+                let token = format!("§{}", id.to_ascii_lowercase());
+                if !rows.iter().any(|row| row.token == token) {
+                    issues.push(Issue {
+                        path: "docs/RULES.md".to_string(),
+                        line: *line,
+                        code: code.to_string(),
+                        message: format!(
+                            "{} is registered in docs/RULES.md but has no row in docs/rules-evidence.md",
+                            id
+                        ),
+                    });
+                }
+            }
+        }
+    }
 }
 
 fn hex_value(byte: u8) -> Option<u8> {
@@ -1054,6 +1372,16 @@ mod tests {
             summary(&issues),
             vec![
                 (
+                    "duplicate-anchor".to_string(),
+                    1,
+                    "docs/guide.md".to_string()
+                ),
+                (
+                    "duplicate-anchor".to_string(),
+                    3,
+                    "docs/guide.md".to_string()
+                ),
+                (
                     "ambiguous-anchor".to_string(),
                     5,
                     "docs/guide.md".to_string()
@@ -1148,6 +1476,11 @@ mod tests {
                 ("evidence".to_string(), 7, "docs/RULES.md".to_string()),
                 ("evidence".to_string(), 8, "docs/RULES.md".to_string()),
                 ("evidence".to_string(), 10, "docs/RULES.md".to_string()),
+                (
+                    "rule-index".to_string(),
+                    1,
+                    "docs/rules-evidence.md".to_string()
+                ),
             ]
         );
     }
@@ -1217,5 +1550,245 @@ mod tests {
             summary(&issues),
             vec![("link".to_string(), 1, "docs/real.md".to_string())]
         );
+    }
+
+    #[test]
+    fn active_links_still_fail_while_history_and_redirects_are_exempt() {
+        let ws = Temp::new("active-links");
+        ws.write("docs/guide.md", "# Guide\n");
+        ws.write(
+            "docs/index.md",
+            concat!(
+                "[broken](gone.md)\n",
+                "[historical](#retired) <!-- optimisemd: historical-link -->\n",
+                "[old address](retired.md) <!-- optimisemd: redirect: guide.md -->\n",
+            ),
+        );
+        assert_eq!(
+            summary(&ws.issues()),
+            vec![("link".to_string(), 1, "docs/index.md".to_string())]
+        );
+    }
+
+    #[test]
+    fn unreferenced_duplicate_heading_anchors_are_reported() {
+        let ws = Temp::new("duplicate-anchors");
+        ws.write(
+            "docs/guide.md",
+            concat!(
+                "# Guide\n",
+                "## Same\n",
+                "[retired](#gone) <!-- optimisemd: historical-link -->\n",
+                "[old address](retired.md) <!-- optimisemd: redirect: guide.md -->\n",
+                "## Same\n",
+            ),
+        );
+        let issues = ws.issues();
+        assert_eq!(
+            summary(&issues),
+            vec![
+                (
+                    "duplicate-anchor".to_string(),
+                    2,
+                    "docs/guide.md".to_string()
+                ),
+                (
+                    "duplicate-anchor".to_string(),
+                    5,
+                    "docs/guide.md".to_string()
+                ),
+            ]
+        );
+        assert!(issues[0].message.contains("same"));
+        assert!(issues[0].message.contains("line 5"));
+    }
+
+    #[test]
+    fn registered_rules_require_an_exact_evidence_row_and_matching_heading() {
+        let ws = Temp::new("rule-index");
+        ws.write(
+            "docs/RULES.md",
+            concat!(
+                "| ID | Rule | Evidence |\n",
+                "| --- | --- | --- |\n",
+                "| R-01 | valid | [part one](rules-evidence/one.md) |\n",
+                "| R-02 | valid | [part one](rules-evidence/one.md) |\n",
+                "| R-02b | missing exact row | [part one](rules-evidence/one.md) |\n",
+                "| R-03 | wrong target | [part two](rules-evidence/two.md) |\n",
+                "| R-04 | continuation allowed | [part two](rules-evidence/two.md) |\n",
+                "| R-58 | distinct | [part two](rules-evidence/two.md) |\n",
+                "| R-499 | distinct | [part two](rules-evidence/two.md) |\n",
+            ),
+        );
+        ws.write(
+            "docs/rules-evidence/one.md",
+            "# Evidence\n\n### R-01\n\nBody.\n\n### R-02\n\nBody.\n",
+        );
+        ws.write(
+            "docs/rules-evidence/two.md",
+            concat!(
+                "# Evidence\n\n",
+                "```md\n### R-03\n```\n\n",
+                "### R-04\n\nBody.\n\n### R-04 (row 2 of 2)\n\nMore.\n\n",
+                "### R-58\n\nBody.\n\n### R-499\n\nBody.\n",
+            ),
+        );
+        ws.write(
+            "docs/rules-evidence.md",
+            concat!(
+                "| § | Part |\n",
+                "| --- | --- |\n",
+                "| §r-01 | `docs/rules-evidence/one.md` |\n",
+                "| §r-02 | `docs/rules-evidence/one.md` |\n",
+                "| §r-03 | `docs/rules-evidence/two.md` |\n",
+                "| §r-04 | `docs/rules-evidence/two.md` |\n",
+                "| §r-58 | `docs/rules-evidence/two.md` |\n",
+                "| §r-499 | `docs/rules-evidence/two.md` |\n",
+            ),
+        );
+        let issues: Vec<_> = ws
+            .issues()
+            .into_iter()
+            .filter(|issue| issue.code == "rule-index")
+            .collect();
+        assert_eq!(
+            summary(&issues),
+            vec![
+                ("rule-index".to_string(), 5, "docs/RULES.md".to_string()),
+                (
+                    "rule-index".to_string(),
+                    5,
+                    "docs/rules-evidence.md".to_string()
+                ),
+            ]
+        );
+        assert!(issues[0].message.contains("R-02b"));
+        assert!(issues[1].message.contains("docs/rules-evidence/two.md"));
+    }
+
+    #[test]
+    fn lesson_sections_and_rows_must_name_each_other_by_heading() {
+        let ws = Temp::new("lesson-index");
+        ws.write(
+            "docs/lessons/one.md",
+            concat!(
+                "### §good\n\nBody.\n\n",
+                "### §lost\n\nBody.\n\n",
+                "Body mentions §bodyonly and §clean, not as headings.\n",
+            ),
+        );
+        ws.write("docs/lessons/two.md", "### §clean\n\nBody.\n");
+        ws.write(
+            "docs/lesson-details.md",
+            concat!(
+                "| Token | Detail |\n",
+                "| --- | --- |\n",
+                "| §good | `docs/lessons/one.md` |\n",
+                "| §bodyonly | `docs/lessons/one.md` |\n",
+                "| §clean | `docs/lessons/one.md` |\n",
+            ),
+        );
+        let issues: Vec<_> = ws
+            .issues()
+            .into_iter()
+            .filter(|issue| issue.code == "lesson-index")
+            .collect();
+        assert_eq!(
+            summary(&issues),
+            vec![
+                (
+                    "lesson-index".to_string(),
+                    4,
+                    "docs/lesson-details.md".to_string()
+                ),
+                (
+                    "lesson-index".to_string(),
+                    5,
+                    "docs/lesson-details.md".to_string()
+                ),
+                (
+                    "lesson-index".to_string(),
+                    5,
+                    "docs/lessons/one.md".to_string()
+                ),
+            ]
+        );
+        assert!(issues[0].message.contains("§bodyonly"));
+        assert!(issues[1].message.contains("§clean"));
+        assert!(issues[2].message.contains("§lost"));
+    }
+
+    #[test]
+    fn memory_sections_and_rows_must_name_each_other_by_heading() {
+        let ws = Temp::new("memory-index");
+        ws.write(
+            "MEMORY.md",
+            concat!(
+                "# MEMORY.md\n\n## Detail sections\n\n",
+                "| § | File |\n",
+                "| --- | --- |\n",
+                "| §good | `docs/memory-details/one.md` |\n",
+                "| §bodyonly | `docs/memory-details/one.md` |\n",
+                "| §wrong | `docs/memory-details/one.md` |\n",
+            ),
+        );
+        ws.write(
+            "docs/memory-details/one.md",
+            concat!(
+                "### §good — a description\n\nBody.\n\n",
+                "### Generic heading\n\nBody.\n\n",
+                "### §lost — another description\n\nBody.\n\n",
+                "Body mentions §bodyonly and §wrong, not as headings.\n",
+            ),
+        );
+        ws.write("docs/memory-details/two.md", "### §wrong — elsewhere\n");
+        let issues: Vec<_> = ws
+            .issues()
+            .into_iter()
+            .filter(|issue| issue.code == "memory-index")
+            .collect();
+        assert_eq!(
+            summary(&issues),
+            vec![
+                ("memory-index".to_string(), 8, "MEMORY.md".to_string()),
+                ("memory-index".to_string(), 9, "MEMORY.md".to_string()),
+                (
+                    "memory-index".to_string(),
+                    9,
+                    "docs/memory-details/one.md".to_string()
+                ),
+            ]
+        );
+        assert!(issues[0].message.contains("§bodyonly"));
+        assert!(issues[1].message.contains("§wrong"));
+        assert!(issues[2].message.contains("§lost"));
+    }
+
+    #[test]
+    fn absent_or_header_only_rule_index_is_one_finding() {
+        for index in [None, Some("| § | Rule |\n| --- | --- |\n")] {
+            let ws = Temp::new("missing-rule-index");
+            ws.write(
+                "docs/RULES.md",
+                "| Rule | Details |\n| --- | --- |\n| R-01 | [evidence](rules-evidence/one.md) |\n| R-02 | [evidence](rules-evidence/one.md) |\n",
+            );
+            ws.write("docs/rules-evidence/one.md", "### R-01\n\nEvidence.\n");
+            if let Some(index) = index {
+                ws.write("docs/rules-evidence.md", index);
+            }
+            let issues: Vec<_> = ws
+                .issues()
+                .into_iter()
+                .filter(|issue| issue.code == "rule-index")
+                .collect();
+            assert_eq!(
+                summary(&issues),
+                vec![(
+                    "rule-index".to_string(),
+                    1,
+                    "docs/rules-evidence.md".to_string()
+                )]
+            );
+        }
     }
 }
