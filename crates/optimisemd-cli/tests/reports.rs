@@ -286,6 +286,89 @@ fn slim_measures_characters_in_a_fixture_workspace() {
 }
 
 #[test]
+fn slim_expands_wildcard_budgets_and_fails_an_over_budget_part() {
+    let root = temp("slim-families");
+    fs::create_dir_all(root.join("docs/lessons")).unwrap();
+    fs::create_dir_all(root.join("docs/hard-won")).unwrap();
+    fs::write(
+        root.join("scripts/check-context-files.sh"),
+        "#!/usr/bin/env bash\nBUDGETS_BLOCK=$(cat <<'BUDGETS'\n('docs/change-process.md', 250, 20000),\n('docs/lessons/*.md', 250, 20),\n('docs/hard-won/*.md', 60, 30),\n('docs/hard-won/02-sealed.md', 60, 60),\nBUDGETS\n)\n",
+    )
+    .unwrap();
+    fs::write(root.join("docs/lessons/01-a.md"), "lesson one\n").unwrap();
+    fs::write(root.join("docs/lessons/02-b.md"), "lesson two\n").unwrap();
+    fs::write(root.join("docs/hard-won/01-a.md"), "trap one\n").unwrap();
+    fs::write(
+        root.join("docs/hard-won/02-sealed.md"),
+        "sealed history that exceeds the family cap\n",
+    )
+    .unwrap();
+    git(&root, &["init", "-q"]);
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-q", "-m", "base"]);
+    let home = temp("slim-families-home");
+    let out = run(&root, &home, &["slim"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("4 files measured"), "{stdout}");
+    let report = fs::read_to_string(root.join("docs/md-slimming-report.md")).unwrap();
+    for file in [
+        "docs/lessons/01-a.md",
+        "docs/lessons/02-b.md",
+        "docs/hard-won/01-a.md",
+        "docs/hard-won/02-sealed.md",
+    ] {
+        assert!(
+            report.contains(&format!("`{file}`")),
+            "{file} missing from report:\n{report}"
+        );
+    }
+    assert!(!report.contains("`docs/lessons/*.md`"), "{report}");
+    let lesson = report
+        .lines()
+        .find(|line| line.contains("`docs/lessons/01-a.md`"))
+        .unwrap();
+    assert!(lesson.contains("| 20 | 55% |"), "{lesson}");
+    let hard_won = report
+        .lines()
+        .find(|line| line.contains("`docs/hard-won/01-a.md`"))
+        .unwrap();
+    assert!(hard_won.contains("| 30 | 30% |"), "{hard_won}");
+    let sealed = report
+        .lines()
+        .find(|line| line.contains("`docs/hard-won/02-sealed.md`"))
+        .unwrap();
+    assert!(
+        sealed.contains("| 60 | 71% |"),
+        "the explicit row should win over the family cap: {sealed}"
+    );
+
+    fs::write(
+        root.join("docs/lessons/01-a.md"),
+        "lesson one is now over the twenty character cap\n",
+    )
+    .unwrap();
+    let out = run(&root, &home, &["slim"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!out.status.success(), "{stdout}");
+    assert!(stdout.contains("1 over budget"), "{stdout}");
+    assert!(
+        stdout.contains("over budget: docs/lessons/01-a.md"),
+        "{stdout}"
+    );
+    let report = fs::read_to_string(root.join("docs/md-slimming-report.md")).unwrap();
+    let lesson = report
+        .lines()
+        .find(|line| line.contains("`docs/lessons/01-a.md`"))
+        .unwrap();
+    assert!(lesson.contains("**over**"), "{lesson}");
+}
+
+#[test]
 fn digest_reads_a_spliced_question_and_drops_a_spliced_notice() {
     let root = temp("digest-spliced");
     let home = temp("digest-spliced-home");

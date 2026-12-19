@@ -4,7 +4,6 @@
 //! <baseline>:<file>` and the working tree; the report is written to `docs/md-slimming-report.md` and the summary line is
 //! printed. Exit 1 when a budgeted file is over budget.
 
-use std::collections::HashMap;
 use std::error::Error;
 use std::fs;
 use std::path::Path;
@@ -90,21 +89,65 @@ fn read_budgets(guard: &str) -> Result<Vec<Budget>, Box<dyn Error>> {
 /// The budget of one file from the one budget home: an explicit row wins over its family row
 /// ('dir/*.md'), the same precedence the context checker enforces, so the writer and the gate can
 /// never disagree about when a part is full.
-pub(crate) fn budget_for(guard: &str, rel: &str) -> Option<(u64, u64)> {
-    let rows = read_budgets(guard).ok()?;
+fn budget_from_rows(rows: &[Budget], rel: &str) -> Option<(u64, u64)> {
     if let Some((_, l, c)) = rows.iter().find(|(p, _, _)| p == rel) {
         return Some((*l, *c));
     }
     let name = rel.rsplit_once('/').map(|(_, n)| n).unwrap_or(rel);
-    for (p, l, c) in &rows {
-        if let Some((dir, file_pat)) = p.rsplit_once('/') {
-            let (pre, suf) = file_pat.split_once('*').unwrap_or(("", ""));
-            if rel.starts_with(&format!("{dir}/")) && name.starts_with(pre) && name.ends_with(suf) {
-                return Some((*l, *c));
-            }
+    for (p, l, c) in rows {
+        let Some((dir, file_pat)) = p.rsplit_once('/') else {
+            continue;
+        };
+        let Some((pre, suf)) = file_pat.split_once('*') else {
+            continue;
+        };
+        if rel.starts_with(&format!("{dir}/")) && name.starts_with(pre) && name.ends_with(suf) {
+            return Some((*l, *c));
         }
     }
     None
+}
+
+pub(crate) fn budget_for(guard: &str, rel: &str) -> Option<(u64, u64)> {
+    let rows = read_budgets(guard).ok()?;
+    budget_from_rows(&rows, rel)
+}
+
+/// Turn each budget row into the files it caps: named rows stay as written, while a family row
+/// ('dir/*.md') becomes every existing file directly in that directory that matches its pattern.
+fn budgeted_files(root: &Path, rows: &[Budget]) -> Vec<String> {
+    let mut files = Vec::new();
+    for (pattern, _, _) in rows {
+        let Some((dir, file_pat)) = pattern.rsplit_once('/') else {
+            if !files.contains(pattern) {
+                files.push(pattern.clone());
+            }
+            continue;
+        };
+        let Some((pre, suf)) = file_pat.split_once('*') else {
+            if !files.contains(pattern) {
+                files.push(pattern.clone());
+            }
+            continue;
+        };
+        let Ok(entries) = fs::read_dir(root.join(dir)) else {
+            continue;
+        };
+        let mut matched: Vec<String> = entries
+            .flatten()
+            .filter(|entry| entry.path().is_file())
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| name.starts_with(pre) && name.ends_with(suf))
+            .map(|name| format!("{dir}/{name}"))
+            .collect();
+        matched.sort();
+        for file in matched {
+            if !files.contains(&file) {
+                files.push(file);
+            }
+        }
+    }
+    files
 }
 
 /// Would appending `add` to `before` cross the budget? Counted exactly the way the context checker
@@ -157,14 +200,10 @@ pub fn run(root: &Path, args: SlimArgs) -> Result<i32, Box<dyn Error>> {
     };
     let guard = fs::read_to_string(root.join("scripts/check-context-files.sh"))?;
     let budgets_raw = read_budgets(&guard)?;
-    let mut budgets: HashMap<String, (u64, u64)> = HashMap::new();
-    for (f, l, c) in &budgets_raw {
-        budgets.insert(f.clone(), (*l, *c));
-    }
     let mut files: Vec<String> = vec!["AGENTS.md".into(), "MEMORY.md".into()];
-    for (f, _, _) in &budgets_raw {
-        if f != "AGENTS.md" && f != "MEMORY.md" && !files.contains(f) {
-            files.push(f.clone());
+    for f in budgeted_files(root, &budgets_raw) {
+        if f != "AGENTS.md" && f != "MEMORY.md" && !files.contains(&f) {
+            files.push(f);
         }
     }
     for extra in [
@@ -187,7 +226,7 @@ pub fn run(root: &Path, args: SlimArgs) -> Result<i32, Box<dyn Error>> {
         let now = char_count(&path)?;
         let old = git_show_size(root, &baseline, &f);
         let lines = line_count(&path)?;
-        let budget = budgets.get(&f).copied();
+        let budget = budget_from_rows(&budgets_raw, &f);
         if let Some((bl, bc)) = budget {
             if now > bc || lines > bl {
                 over.push(f.clone());
