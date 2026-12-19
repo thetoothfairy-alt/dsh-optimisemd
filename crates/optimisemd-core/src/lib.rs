@@ -7,9 +7,11 @@
 pub mod audit;
 pub mod baseline;
 pub mod context;
+pub mod counts;
 pub mod docs_check;
 pub mod lifecycle;
 pub mod promo;
+pub mod record;
 pub mod repo;
 pub mod revision;
 pub mod snapshot;

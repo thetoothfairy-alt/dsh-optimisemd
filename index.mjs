@@ -7,7 +7,7 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import Schema from '@deepseek-ai/schemastery'
 import { dbPathOf, loadNative } from './lib/native.mjs'
 import { MEMORY_DESCRIPTION, MEMORY_OUTPUT_SCHEMA, MEMORY_PARAMETERS, executeMemoryAction } from './lib/action.mjs'
-import { SAVE_DESCRIPTION, SAVE_OUTPUT_SCHEMA, SAVE_PARAMETERS, executeRepoAction } from './lib/repo-action.mjs'
+import { RECORD_DESCRIPTION, RECORD_OUTPUT_SCHEMA, RECORD_PARAMETERS, WARNING_PARAMETERS, WARNING_OUTPUT_SCHEMA, WITHDRAW_PARAMETERS, executeRecord, executeKeepInView, executeWithdrawWarning, renderRecord, renderWarning } from './lib/repo-action.mjs'
 
 export const name = 'memory'
 export const inject = ['tools', 'systemPrompt']
@@ -22,13 +22,33 @@ export const Config = Schema.object({
   snapshotOrder: Schema.number().default(DEFAULT_SNAPSHOT_ORDER).description('systemPrompt section order'),
 })
 
-export function makeSaveTool(RepoWriter, native) {
+export function makeSaveTool(RepoWriter) {
   return defineTool({
     name: 'memory_save',
-    description: SAVE_DESCRIPTION,
-    parameters: SAVE_PARAMETERS,
-    output: { schema: SAVE_OUTPUT_SCHEMA, render: (_args, value) => [{ type: 'text', text: native.renderSave(JSON.stringify(value)) }] },
-    execute: (args, exec) => executeRepoAction(RepoWriter, args, exec),
+    description: RECORD_DESCRIPTION,
+    parameters: RECORD_PARAMETERS,
+    output: { schema: RECORD_OUTPUT_SCHEMA, render: (_args, value) => [{ type: 'text', text: renderRecord(value) }] },
+    execute: (args, exec) => executeRecord(RepoWriter, args, exec),
+  })
+}
+
+export function makeKeepInViewTool(RepoWriter) {
+  return defineTool({
+    name: 'memory_keep_in_view',
+    description: 'Admit a short always-read warning that references existing evidence. Changes MEMORY.md and reconciles generated counts in docs/memory-process.md, never the evidence owner.',
+    parameters: WARNING_PARAMETERS,
+    output: { schema: WARNING_OUTPUT_SCHEMA, render: (_args, value) => [{ type: 'text', text: renderWarning(value, 'admit') }] },
+    execute: (args, exec) => executeKeepInView(RepoWriter, args, exec),
+  })
+}
+
+export function makeWithdrawWarningTool(RepoWriter) {
+  return defineTool({
+    name: 'memory_withdraw_warning',
+    description: 'Withdraw one exact warning row from MEMORY.md and reconcile generated counts in docs/memory-process.md. The evidence owner stays intact.',
+    parameters: WITHDRAW_PARAMETERS,
+    output: { schema: WARNING_OUTPUT_SCHEMA, render: (_args, value) => [{ type: 'text', text: renderWarning(value, 'withdraw') }] },
+    execute: (args, exec) => executeWithdrawWarning(RepoWriter, args, exec),
   })
 }
 
@@ -49,7 +69,9 @@ export function apply(ctx, config = {}) {
   const snapshots = new WeakMap()
 
   ctx.tools.register(makeMemoryTool(store, native))
-  ctx.tools.register(makeSaveTool(native.RepoWriter, native))
+  ctx.tools.register(makeSaveTool(native.RepoWriter))
+  ctx.tools.register(makeKeepInViewTool(native.RepoWriter))
+  ctx.tools.register(makeWithdrawWarningTool(native.RepoWriter))
 
   ctx.systemPrompt.section({
     name: 'dsh-optimisemd:memory',

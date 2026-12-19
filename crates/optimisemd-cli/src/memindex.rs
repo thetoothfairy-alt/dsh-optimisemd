@@ -31,16 +31,7 @@ fn words_of(fact: &str) -> HashSet<String> {
         .collect()
 }
 
-/// The fact text and the date of a parseable row: `- **<text>** (<date>) — \`<file>.md\``.
-pub(crate) fn fact_parts(line: &str) -> Option<(String, Option<String>)> {
-    let rest = line.strip_prefix("- **")?;
-    let mid = rest.find("** (")?;
-    let text = rest[..mid].to_string();
-    let after = &rest[mid + 4..];
-    let close = after.find(')')?;
-    let date = after[..close].to_string();
-    Some((text, Some(date)))
-}
+pub(crate) use optimisemd_core::counts::fact_parts;
 
 /// The belief files and the diary a credential must never reach. The scan is deliberately narrow:
 /// it fires on credential-shaped values only, so prose, commit hashes and `op://` fetch references

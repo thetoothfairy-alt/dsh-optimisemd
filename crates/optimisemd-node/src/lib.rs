@@ -212,11 +212,23 @@ pub struct Written {
     pub day: Option<String>,
 }
 
-/// The repo stores: MEMORY.md rows, detail-part sections and the day's line. This is P2 — one call creates a fact in the
-/// repository instead of an edit plus three checks.
+/// Repository writer. The legacy `save` stores MEMORY.md rows, detail-part sections and the day's line.
+/// The destination-first `record_checked` writes only a dated, sourced fact in one existing owner.
+/// Warnings have separate deliberate admission and withdrawal calls.
 #[napi]
 pub struct RepoWriter {
     inner: Repo,
+}
+
+#[napi(object)]
+pub struct Recorded {
+    pub owner: String,
+    pub anchor: String,
+}
+
+#[napi(object)]
+pub struct AdmittedWarning {
+    pub row: String,
 }
 
 #[napi]
@@ -228,7 +240,7 @@ impl RepoWriter {
         }
     }
 
-    // The tool exposes one create call; the store's fields are its arguments.
+    // Compatibility surface for the legacy row-writing save; the tools use record_checked below.
     #[allow(clippy::too_many_arguments)]
     #[napi]
     pub fn save(
@@ -291,6 +303,51 @@ impl RepoWriter {
             part: w.part,
             day: w.day,
         })
+    }
+
+    #[napi]
+    pub fn record_checked(
+        &self,
+        text: String,
+        date: String,
+        owner: String,
+        anchor: String,
+        provenance: String,
+    ) -> napi::Result<Recorded> {
+        let date = if date.is_empty() { today()? } else { date };
+        let got = self
+            .inner
+            .record_checked(&text, &date, &owner, &anchor, &provenance)
+            .map_err(|e| napi::Error::from_reason(e.to_string()))?;
+        Ok(Recorded {
+            owner: got.owner,
+            anchor: got.anchor,
+        })
+    }
+
+    #[napi]
+    pub fn keep_in_view_checked(
+        &self,
+        text: String,
+        date: String,
+        owner: String,
+        anchor: String,
+    ) -> napi::Result<AdmittedWarning> {
+        let date = if date.is_empty() { today()? } else { date };
+        let got = self
+            .inner
+            .keep_in_view_checked(&text, &date, &owner, &anchor)
+            .map_err(|e| napi::Error::from_reason(e.to_string()))?;
+        Ok(AdmittedWarning { row: got.row })
+    }
+
+    #[napi]
+    pub fn withdraw_warning_checked(&self, row: String) -> napi::Result<AdmittedWarning> {
+        let got = self
+            .inner
+            .withdraw_warning_checked(&row)
+            .map_err(|e| napi::Error::from_reason(e.to_string()))?;
+        Ok(AdmittedWarning { row: got.row })
     }
 
     #[napi]

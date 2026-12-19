@@ -413,7 +413,7 @@ impl Repo {
     }
 
     /// The workspace checker is mandatory for every checked core write. There is no fallback.
-    fn run_memory_gate(&self) -> Result<(), String> {
+    pub(crate) fn run_memory_gate(&self) -> Result<(), String> {
         let script = self.root.join("scripts/check-memory-index.sh");
         if !script.is_file() {
             return Err("not checked: scripts/check-memory-index.sh is missing".into());

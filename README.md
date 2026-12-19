@@ -13,15 +13,17 @@ platform.
 | Tool | Writes | When |
 |---|---|---|
 | `memory` | tier 0, the capped store (`add`/`replace`/`remove`/`query`) | preferences and the workspace pointer |
-| `memory_save` | **the repository** — a dated `MEMORY.md` row (≤200 chars), optionally its `docs/memory-details` section, and the `memory/<date>.md` line | facts; refuses duplicates, over-long rows and pointers that are not a part/runbook/skill/landmine index |
+| `memory_save` | one existing owning document — a dated fact, evidence text and one-line source in its named section; never `MEMORY.md` or a daily log | facts and findings; refuses duplicates and missing owners or headings |
+| `memory_keep_in_view` | `MEMORY.md` — a deliberate warning row of at most 200 characters and its date, linked to existing evidence; also reconciles generated measured counts in `docs/memory-process.md`. No owner is edited | short, fresh, high-consequence reminders worth every later session seeing |
+| `memory_withdraw_warning` | `MEMORY.md` — removes the exact admitted warning row and reconciles those measured counts; evidence and owners stay intact | when the warning is no longer true or needed |
 
 ## Command line
 
 The same crate ships `dsh-optimisemd`, the binary the workspace's nightlies call:
 
 ```
-dsh-optimisemd promote            # demote + promote candidates (report)
-dsh-optimisemd promote --apply    # add missing detail rows and move quiet rows into their part, gated by the check
+dsh-optimisemd promote            # candidate report only; never moves memory
+dsh-optimisemd promote --apply    # explicit legacy migration only; never scheduled
 dsh-optimisemd tier0 list|add|replace|remove|query|verify|history
 dsh-optimisemd check              # the workspace's index check
 dsh-optimisemd export             # memory/logs/memento-export.md from a read-only store copy
@@ -154,7 +156,9 @@ Per-profile overrides (for example a different database file) go in the profile'
 
 ## Gated saves
 
-`memory_save` requires `scripts/check-memory-index.sh`. If it is missing, the save is refused
+The three tools above use the same checked transaction: backup to `memory/logs/`, current-byte check,
+lock, atomic change, workspace gate with rollback on failure, and finder refresh. They require
+`scripts/check-memory-index.sh`, which must exist and pass. If it is missing, the save is refused
 before any file or audit log is written and reports **not checked**. If it exists but cannot run
 or reports findings, the save is rolled back. There is no built-in substitute that silently passes.
 `docs-check` and `revise` use the separate active-document checker and do not depend on a workspace
