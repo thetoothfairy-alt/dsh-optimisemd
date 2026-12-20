@@ -231,6 +231,11 @@ pub struct AdmittedWarning {
     pub row: String,
 }
 
+#[napi(object)]
+pub struct Amended {
+    pub owner: String,
+}
+
 #[napi]
 impl RepoWriter {
     #[napi(constructor)]
@@ -318,6 +323,41 @@ impl RepoWriter {
         let got = self
             .inner
             .record_checked(&text, &date, &owner, &anchor, &provenance)
+            .map_err(|e| napi::Error::from_reason(e.to_string()))?;
+        Ok(Recorded {
+            owner: got.owner,
+            anchor: got.anchor,
+        })
+    }
+
+    #[napi]
+    pub fn amend_checked(
+        &self,
+        owner: String,
+        old: String,
+        new_text: String,
+    ) -> napi::Result<Amended> {
+        let got = self
+            .inner
+            .amend_checked(&owner, &old, &new_text)
+            .map_err(|e| napi::Error::from_reason(e.to_string()))?;
+        Ok(Amended { owner: got.owner })
+    }
+
+    #[napi]
+    pub fn move_checked(
+        &self,
+        row: String,
+        owner: String,
+        anchor: String,
+        text: String,
+        date: String,
+        provenance: String,
+    ) -> napi::Result<Recorded> {
+        let date = if date.is_empty() { today()? } else { date };
+        let got = self
+            .inner
+            .move_checked(&row, &text, &date, &owner, &anchor, &provenance)
             .map_err(|e| napi::Error::from_reason(e.to_string()))?;
         Ok(Recorded {
             owner: got.owner,

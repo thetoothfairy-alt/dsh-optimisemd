@@ -7,7 +7,7 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import Schema from '@deepseek-ai/schemastery'
 import { dbPathOf, loadNative } from './lib/native.mjs'
 import { MEMORY_DESCRIPTION, MEMORY_OUTPUT_SCHEMA, MEMORY_PARAMETERS, executeMemoryAction } from './lib/action.mjs'
-import { RECORD_DESCRIPTION, RECORD_OUTPUT_SCHEMA, RECORD_PARAMETERS, WARNING_PARAMETERS, WARNING_OUTPUT_SCHEMA, WITHDRAW_PARAMETERS, executeRecord, executeKeepInView, executeWithdrawWarning, renderRecord, renderWarning } from './lib/repo-action.mjs'
+import { RECORD_DESCRIPTION, RECORD_OUTPUT_SCHEMA, RECORD_PARAMETERS, WARNING_PARAMETERS, WARNING_OUTPUT_SCHEMA, WITHDRAW_PARAMETERS, AMEND_DESCRIPTION, AMEND_PARAMETERS, AMEND_OUTPUT_SCHEMA, MOVE_DESCRIPTION, MOVE_PARAMETERS, MOVE_OUTPUT_SCHEMA, executeRecord, executeKeepInView, executeWithdrawWarning, executeAmend, executeMove, renderRecord, renderWarning, renderAmend, renderMove } from './lib/repo-action.mjs'
 
 export const name = 'memory'
 export const inject = ['tools', 'systemPrompt']
@@ -52,6 +52,26 @@ export function makeWithdrawWarningTool(RepoWriter) {
   })
 }
 
+export function makeAmendTool(RepoWriter) {
+  return defineTool({
+    name: 'memory_amend',
+    description: AMEND_DESCRIPTION,
+    parameters: AMEND_PARAMETERS,
+    output: { schema: AMEND_OUTPUT_SCHEMA, render: (_args, value) => [{ type: 'text', text: renderAmend(value) }] },
+    execute: (args, exec) => executeAmend(RepoWriter, args, exec),
+  })
+}
+
+export function makeMoveTool(RepoWriter) {
+  return defineTool({
+    name: 'memory_move',
+    description: MOVE_DESCRIPTION,
+    parameters: MOVE_PARAMETERS,
+    output: { schema: MOVE_OUTPUT_SCHEMA, render: (_args, value) => [{ type: 'text', text: renderMove(value) }] },
+    execute: (args, exec) => executeMove(RepoWriter, args, exec),
+  })
+}
+
 export function makeMemoryTool(store, native) {
   return defineTool({
     name: 'memory',
@@ -72,6 +92,8 @@ export function apply(ctx, config = {}) {
   ctx.tools.register(makeSaveTool(native.RepoWriter))
   ctx.tools.register(makeKeepInViewTool(native.RepoWriter))
   ctx.tools.register(makeWithdrawWarningTool(native.RepoWriter))
+  ctx.tools.register(makeAmendTool(native.RepoWriter))
+  ctx.tools.register(makeMoveTool(native.RepoWriter))
 
   ctx.systemPrompt.section({
     name: 'dsh-optimisemd:memory',

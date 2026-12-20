@@ -7,7 +7,7 @@ import assert from 'node:assert/strict'
 import { loadNative, nativeFile } from '../lib/native.mjs'
 import { executeMemoryAction } from '../lib/action.mjs'
 import { executeRepoAction, localDate } from '../lib/repo-action.mjs'
-import { makeSaveTool, makeKeepInViewTool, makeWithdrawWarningTool } from '../index.mjs'
+import { apply, makeSaveTool, makeKeepInViewTool, makeWithdrawWarningTool, makeAmendTool, makeMoveTool } from '../index.mjs'
 import { mkdirSync, writeFileSync, readFileSync } from 'node:fs'
 
 test('nativeFile names one artifact per platform', () => {
@@ -158,5 +158,43 @@ test('the default tools save evidence directly and admit warnings separately', a
     assert.equal(gone.ok, true, gone.error)
     assert.equal(readFileSync(join(dir, 'MEMORY.md'), 'utf8'), beforeWithdraw.replace(warned.row + '\n', ''))
     assert.equal((readFileSync(join(dir, 'memory/logs/indexer-calls'), 'utf8').match(/index/g) || []).length, 3)
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+
+test('memory_amend and memory_move run checked maintenance through the registered tools', async () => {
+  const { RepoWriter } = loadNative()
+  const dir = mkdtempSync(join(tmpdir(), 'optimisemd-maintain-'))
+  try {
+    mkdirSync(join(dir, 'docs/memory-details'), { recursive: true })
+    mkdirSync(join(dir, 'scripts'), { recursive: true })
+    mkdirSync(join(dir, 'memory/logs'), { recursive: true })
+    mkdirSync(join(dir, 'bin'), { recursive: true })
+    writeFileSync(join(dir, 'scripts/check-memory-index.sh'), '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+    writeFileSync(join(dir, 'bin/dsh-belfind'), '#!/bin/sh\nprintf "index\\n" >> memory/logs/indexer-calls\n', { mode: 0o755 })
+    const row = '- **An old row.** (2026-01-01) — `docs/memory-details/01.md`'
+    const memory = '# Index\n\n## Read these first when something looks wrong\n- **An existing warning.** (2026-01-01) — `docs/memory-details/01.md`\n\n## Subject facts\n' + row + '\n'
+    const owner = '# Machine\n\n## Hardware\nExisting hardware notes.\n\n## Other\nUnrelated.\n'
+    writeFileSync(join(dir, 'MEMORY.md'), memory)
+    writeFileSync(join(dir, 'docs/memory-details/01.md'), owner)
+    const exec = { signal: { throwIfAborted() {} }, agent: { session: { id: 's1', header: { cwd: dir, agentPreset: '' } } } }
+    const amend = makeAmendTool(RepoWriter)
+    const revised = await amend.execute({ owner: 'docs/memory-details/01.md', old: 'Existing hardware notes.', newText: 'Revised hardware notes.' }, exec)
+    assert.deepEqual(revised, { ok: true, owner: 'docs/memory-details/01.md' })
+    assert.equal(readFileSync(join(dir, 'docs/memory-details/01.md'), 'utf8'), owner.replace('Existing hardware notes.', 'Revised hardware notes.'))
+    const unsafe = await amend.execute({ owner: 'MEMORY.md', old: memory.split('\n')[3], newText: '- **Changed warning.**' }, exec)
+    assert.equal(unsafe.ok, false)
+    assert.equal(readFileSync(join(dir, 'MEMORY.md'), 'utf8'), memory)
+    const move = makeMoveTool(RepoWriter)
+    await assert.rejects(() => move.execute({ row, owner: 'docs/memory-details/01.md', anchor: 'Other', text: 'Existing finding.' }, exec), /provenance/)
+    const moved = await move.execute({ row, owner: 'docs/memory-details/01.md', anchor: 'Other', text: 'Existing finding.', date: '2026-12-20', provenance: 'machine audit' }, exec)
+    assert.equal(moved.ok, true, moved.error)
+    assert.equal(moved.owner, 'docs/memory-details/01.md')
+    assert.match(moved.anchor, /^Other/)
+    assert.equal(readFileSync(join(dir, 'MEMORY.md'), 'utf8'), memory.replace(row + '\n', ''))
+    assert.ok(readFileSync(join(dir, 'docs/memory-details/01.md'), 'utf8').includes('- **2026-12-20** — Existing finding.\n  Source: machine audit'))
+    const named = []
+    apply({ tools: { register(tool) { named.push(tool.name) } }, systemPrompt: { section() {} } }, { dbPath: join(dir, 'memory.db') })
+    for (const name of ['memory', 'memory_save', 'memory_keep_in_view', 'memory_withdraw_warning', 'memory_amend', 'memory_move']) assert.ok(named.includes(name), name)
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })

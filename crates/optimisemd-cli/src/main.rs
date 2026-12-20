@@ -26,6 +26,41 @@ struct Cli {
     cmd: Cmd,
 }
 
+#[derive(Args)]
+struct AmendArgs {
+    /// Existing owning document, or MEMORY.md for one lookup row.
+    #[arg(long)]
+    owner: String,
+    /// Exact passage to replace (one complete lookup row when owner is MEMORY.md).
+    #[arg(long, allow_hyphen_values = true)]
+    old: String,
+    /// Replacement passage; omit or pass an empty string to remove it.
+    #[arg(long, allow_hyphen_values = true)]
+    new_text: Option<String>,
+}
+
+#[derive(Args)]
+struct MoveArgs {
+    /// Exact lookup row in MEMORY.md.
+    #[arg(long, allow_hyphen_values = true)]
+    row: String,
+    /// Existing owning document that will hold the dated evidence.
+    #[arg(long)]
+    owner: String,
+    /// Exact title of an existing section in the owner.
+    #[arg(long)]
+    anchor: String,
+    /// Evidence wording to record.
+    #[arg(long, allow_hyphen_values = true)]
+    text: String,
+    /// YYYY-MM-DD (default: today, local).
+    #[arg(long)]
+    date: Option<String>,
+    /// One line naming where the evidence came from.
+    #[arg(long, allow_hyphen_values = true)]
+    provenance: String,
+}
+
 #[derive(Subcommand)]
 enum Cmd {
     /// Report demote and promote candidates; apply both with --apply.
@@ -73,6 +108,10 @@ enum Cmd {
         #[arg(long)]
         apply: bool,
     },
+    /// Revise or remove one exact passage, or one ordinary MEMORY.md lookup row, through checked writes.
+    MemoryAmend(AmendArgs),
+    /// Move one ordinary MEMORY.md lookup row into an existing owner section with dated evidence.
+    MemoryMove(MoveArgs),
     /// Validate active-document links, anchors and evidence indexes without changing files.
     DocsCheck,
     /// Add the memory chain (daily logs, MEMORY.md, lessons, landmines, details) to the document map.
@@ -350,6 +389,24 @@ fn run(root: &Path, cmd: Cmd) -> Result<i32, Box<dyn std::error::Error>> {
                     .map_err(|e| format!("revise: {e}"))?;
                 println!("{}", serde_json::to_string_pretty(&plan)?);
             }
+            Ok(0)
+        }
+        Cmd::MemoryAmend(a) => {
+            let got = optimisemd_core::Repo::new(root)
+                .amend_checked(&a.owner, &a.old, a.new_text.as_deref().unwrap_or(""))
+                .map_err(|e| format!("memory-amend: {e}"))?;
+            println!("amended {}", got.owner);
+            Ok(0)
+        }
+        Cmd::MemoryMove(a) => {
+            let date = a
+                .date
+                .filter(|d| !d.is_empty())
+                .unwrap_or_else(|| chrono::Local::now().format("%Y-%m-%d").to_string());
+            let got = optimisemd_core::Repo::new(root)
+                .move_checked(&a.row, &a.text, &date, &a.owner, &a.anchor, &a.provenance)
+                .map_err(|e| format!("memory-move: {e}"))?;
+            println!("moved to {} § {}", got.owner, got.anchor);
             Ok(0)
         }
         Cmd::DocsCheck => {

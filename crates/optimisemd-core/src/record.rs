@@ -22,6 +22,12 @@ pub struct Warning {
     pub row: String,
 }
 
+/// An owner document whose evidence wording was changed in place.
+#[derive(Debug, Clone)]
+pub struct Amended {
+    pub owner: String,
+}
+
 fn invalid(message: impl Into<String>) -> RepoError {
     RepoError::Invalid(message.into())
 }
@@ -47,11 +53,23 @@ fn owner_path(root: &Path, owner: &str) -> Result<(String, PathBuf), RepoError> 
         || (owner.starts_with("skills/") && owner.ends_with("/SKILL.md"));
     let generated = matches!(
         owner,
-        "docs/docs-index.md" | "docs/lesson-details.md" | "docs/hard-won.md"
+        "docs/docs-index.md"
+            | "docs/lesson-details.md"
+            | "docs/hard-won.md"
+            | "docs/memory-process.md"
+            | "docs/md-slimming-report.md"
+            | "docs/memory-log-index.md"
+            | "docs/session-index.md"
+            | "docs/session-commits.md"
     );
-    if !allowed || generated || !owner.ends_with(".md") {
+    if !allowed || !owner.ends_with(".md") {
         return Err(invalid(
             "owner must be an existing subject document under docs/ or an existing skill",
+        ));
+    }
+    if generated {
+        return Err(invalid(
+            "generated documents cannot be edited as evidence owners; update their source instead",
         ));
     }
     let canonical_root = fs::canonicalize(root)?;
@@ -184,6 +202,86 @@ fn insert_in_section(source: &str, anchor: &str, block: &str) -> Result<String, 
     let rest = lines[rest_start..].concat();
     let separator = if rest.is_empty() { "" } else { "\n" };
     Ok(format!("{prefix}{block}\n{separator}{rest}"))
+}
+
+/// Edit one lookup row in MEMORY.md without touching its headings or admitted warnings.
+fn memory_after_edit(before: &str, old: &str, new: &str) -> Result<String, RepoError> {
+    if old.is_empty() || old.contains(['\r', '\n', '\0']) || !old.starts_with("- ") {
+        return Err(invalid(
+            "name one complete non-warning MEMORY.md lookup row",
+        ));
+    }
+    if old == new {
+        return Err(invalid("the replacement is identical; nothing changed"));
+    }
+    if !new.is_empty()
+        && (new.contains(['\r', '\n', '\0']) || !new.starts_with("- ") || new.trim() == "-")
+    {
+        return Err(invalid("a replacement MEMORY.md row must be one line starting with '- ', or empty to remove it"));
+    }
+    let lines: Vec<&str> = before.split_inclusive('\n').collect();
+    let plain: Vec<&str> = lines.iter().map(|l| l.trim_end_matches('\n')).collect();
+    let flags = heading_flags(&plain);
+    let heads: Vec<usize> = plain
+        .iter()
+        .enumerate()
+        .filter(|(i, l)| flags[*i] && heading_text(l) == heading_text(WARNINGS))
+        .map(|(i, _)| i)
+        .collect();
+    let [head] = heads.as_slice() else {
+        return Err(invalid(
+            "MEMORY.md must have exactly one warnings section before a lookup row can be edited",
+        ));
+    };
+    let end = plain
+        .iter()
+        .enumerate()
+        .skip(head + 1)
+        .find(|(i, _)| flags[*i])
+        .map(|(i, _)| i)
+        .unwrap_or(plain.len());
+    let hits: Vec<usize> = plain
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| **l == old)
+        .map(|(i, _)| i)
+        .collect();
+    if hits.len() != 1 {
+        return Err(invalid(
+            "that exact lookup row was not found once in MEMORY.md; nothing was changed",
+        ));
+    }
+    let at = hits[0];
+    if at >= *head && at < end {
+        return Err(invalid("admitted warnings are not ordinary lookup rows; use their admission and withdrawal operations"));
+    }
+    if !new.is_empty() && plain.iter().enumerate().any(|(i, l)| i != at && *l == new) {
+        return Err(RepoError::Duplicate(new.chars().take(80).collect()));
+    }
+    let mut after = String::with_capacity(before.len() + new.len());
+    for (i, l) in lines.iter().enumerate() {
+        if i == at {
+            if !new.is_empty() {
+                after.push_str(new);
+                if l.ends_with('\n') {
+                    after.push('\n');
+                }
+            }
+        } else {
+            after.push_str(l);
+        }
+    }
+    Ok(after)
+}
+
+/// Number of byte positions at which one exact passage begins, including overlapping repeats.
+fn occurrences(text: &str, needle: &str) -> Vec<usize> {
+    text.as_bytes()
+        .windows(needle.len())
+        .enumerate()
+        .filter(|(_, part)| *part == needle.as_bytes())
+        .map(|(i, _)| i)
+        .collect()
 }
 
 fn read_text(path: &Path) -> Result<String, RepoError> {
@@ -325,6 +423,128 @@ impl Repo {
         let change = Change::put(&self.root(), &owner, after.into_bytes())
             .map_err(|e| invalid(e.to_string()))?;
         checked_write(self, "record", vec![change], std::slice::from_ref(&owner))?;
+        Ok(Recorded {
+            owner,
+            anchor: anchor.to_string(),
+        })
+    }
+
+    /// Revise or remove one exact passage in an existing owner. On MEMORY.md only one complete
+    /// ordinary lookup row may change; warnings, headings and structure use their own operations.
+    pub fn amend_checked(&self, owner: &str, old: &str, new: &str) -> Result<Amended, RepoError> {
+        if old.is_empty() || old == new || old.contains('\0') || new.contains('\0') {
+            return Err(invalid(
+                "name a nonempty exact passage and a different replacement (empty removes it)",
+            ));
+        }
+        if owner == "MEMORY.md" {
+            let before = read_text(&self.root().join(owner))?;
+            let after = memory_after_edit(&before, old, new)?;
+            let change = Change::put(&self.root(), owner, after.as_bytes().to_vec())
+                .map_err(|e| invalid(e.to_string()))?;
+            let mut changes = vec![change];
+            let mut touched = vec!["MEMORY.md".to_string()];
+            if let Some(counts_change) =
+                reconciled_counts(&self.root(), &self.root().join(counts::DOC), &after)?
+            {
+                changes.push(counts_change);
+                touched.push(counts::DOC.to_string());
+            }
+            checked_write(self, "memory-amend", changes, &touched)?;
+            return Ok(Amended {
+                owner: owner.to_string(),
+            });
+        }
+        if owner == counts::DOC {
+            return Err(invalid("the memory process document is not evidence; edit its prose outside the memory tools and regenerate counts separately"));
+        }
+        let (owner, path) = owner_path(&self.root(), owner)?;
+        let before = read_text(&path)?;
+        let hits = occurrences(&before, old);
+        if hits.len() != 1 {
+            return Err(invalid(format!(
+                "the exact passage must occur once in {owner}; found {} occurrence(s)",
+                hits.len()
+            )));
+        }
+        let at = hits[0];
+        let after = format!("{}{}{}", &before[..at], new, &before[at + old.len()..]);
+        if after.trim().is_empty() {
+            return Err(invalid("that change would empty the owner; remove the document through its own lifecycle instead"));
+        }
+        let change = Change::put(&self.root(), &owner, after.into_bytes())
+            .map_err(|e| invalid(e.to_string()))?;
+        checked_write(
+            self,
+            "memory-amend",
+            vec![change],
+            std::slice::from_ref(&owner),
+        )?;
+        Ok(Amended { owner })
+    }
+
+    /// Move one ordinary MEMORY.md lookup row into an existing owner section as dated evidence.
+    /// The lookup removal, evidence append and reconciled counts share one transaction.
+    pub fn move_checked(
+        &self,
+        row: &str,
+        text: &str,
+        date: &str,
+        owner: &str,
+        anchor: &str,
+        provenance: &str,
+    ) -> Result<Recorded, RepoError> {
+        check_text(text)?;
+        if !valid_date(date) {
+            return Err(invalid(
+                "date must be a real calendar date in YYYY-MM-DD form",
+            ));
+        }
+        if provenance.trim().is_empty() || provenance.contains(['\r', '\n', '\0']) {
+            return Err(invalid(
+                "provenance must be one nonempty line naming the source",
+            ));
+        }
+        if owner == counts::DOC {
+            return Err(invalid(
+                "the memory process document is not an evidence owner",
+            ));
+        }
+        let (owner, path) = owner_path(&self.root(), owner)?;
+        let before = read_text(&path)?;
+        if before.contains(text) {
+            return Err(RepoError::Duplicate(text.chars().take(80).collect()));
+        }
+        let body = text
+            .lines()
+            .enumerate()
+            .map(|(i, line)| {
+                if i == 0 {
+                    line.to_string()
+                } else {
+                    format!("  {line}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let block = format!("- **{date}** — {body}\n  Source: {}", provenance.trim());
+        let owner_after = insert_in_section(&before, anchor, &block)?;
+        let memory_before = read_text(&self.root().join("MEMORY.md"))?;
+        let memory_after = memory_after_edit(&memory_before, row, "")?;
+        let mut changes = vec![
+            Change::put(&self.root(), &owner, owner_after.into_bytes())
+                .map_err(|e| invalid(e.to_string()))?,
+            Change::put(&self.root(), "MEMORY.md", memory_after.as_bytes().to_vec())
+                .map_err(|e| invalid(e.to_string()))?,
+        ];
+        let mut touched = vec![owner.clone(), "MEMORY.md".to_string()];
+        if let Some(counts_change) =
+            reconciled_counts(&self.root(), &self.root().join(counts::DOC), &memory_after)?
+        {
+            changes.push(counts_change);
+            touched.push(counts::DOC.to_string());
+        }
+        checked_write(self, "memory-move", changes, &touched)?;
         Ok(Recorded {
             owner,
             anchor: anchor.to_string(),

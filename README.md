@@ -16,6 +16,8 @@ platform.
 | `memory_save` | one existing owning document — a dated fact, evidence text and one-line source in its named section; never `MEMORY.md` or a daily log | facts and findings; refuses duplicates and missing owners or headings |
 | `memory_keep_in_view` | `MEMORY.md` — a deliberate warning row of at most 200 characters and its date, linked to existing evidence; also reconciles generated measured counts in `docs/memory-process.md`. No owner is edited | short, fresh, high-consequence reminders worth every later session seeing |
 | `memory_withdraw_warning` | `MEMORY.md` — removes the exact admitted warning row and reconciles those measured counts; evidence and owners stay intact | when the warning is no longer true or needed |
+| `memory_amend` | one existing owning document — replaces or removes one exact passage; on `MEMORY.md` only one complete ordinary lookup row outside warnings; reconciles affected counts | correcting or removing existing evidence wording, or withdrawing a retained lookup row; not for appending a fact or changing a warning |
+| `memory_move` | one ordinary lookup row in `MEMORY.md` → one dated evidence entry with its source in an existing owner's uniquely named section; reconciles affected counts | deliberately relocating a retained lookup row; never automatic and never creates an owner or heading |
 
 ## Command line
 
@@ -40,6 +42,8 @@ dsh-optimisemd landmine add …     # one hard-won line + its reproduction, guar
 dsh-optimisemd check [paths…]     # the MEMORY.md index rules (the bash gate wraps this)
 dsh-optimisemd docs-check         # active links, anchors, evidence coverage and lifecycle metadata
 dsh-optimisemd revise request.json [--apply]
+dsh-optimisemd memory-amend --owner DOC --old TEXT [--new-text TEXT]  # omit or empty --new-text removes
+dsh-optimisemd memory-move --row ROW --owner DOC --anchor HEADING --text TEXT --provenance SOURCE [--date YYYY-MM-DD]
 dsh-optimisemd find --context QUERY… # expand ranked hits through successors, read-only
 dsh-optimisemd baseline [--request QUERY]…
 ```
@@ -156,8 +160,15 @@ Per-profile overrides (for example a different database file) go in the profile'
 
 ## Gated saves
 
-The three tools above use the same checked transaction: backup to `memory/logs/`, current-byte check,
-lock, atomic change, workspace gate with rollback on failure, and finder refresh. They require
+The five Markdown write tools above (`memory_save`, `memory_keep_in_view`,
+`memory_withdraw_warning`, `memory_amend` and `memory_move`) use the same checked transaction: backup
+to `memory/logs/`, current-byte check, lock, atomic change, workspace gate with rollback on failure,
+and finder refresh. An amendment accepts one nonempty exact passage that occurs once, a different
+replacement, or an empty replacement to remove it. On `MEMORY.md` the passage must be one complete
+ordinary lookup row outside the warning section. A move requires the exact ordinary row, an existing
+owner and unique heading, nonempty evidence and a one-line source; the date defaults to today. Both
+refuse malformed requests, missing or repeated matches, duplicate evidence, generated owners and
+no-ops before changing files. A move restores both files if the gate or index refresh fails. They require
 `scripts/check-memory-index.sh`, which must exist and pass. If it is missing, the save is refused
 before any file or audit log is written and reports **not checked**. If it exists but cannot run
 or reports findings, the save is rolled back. There is no built-in substitute that silently passes.

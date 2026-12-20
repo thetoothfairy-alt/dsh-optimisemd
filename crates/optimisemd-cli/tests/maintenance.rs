@@ -306,3 +306,121 @@ fn a_redirect_through_a_symlink_to_an_outside_file_is_rejected() {
     let _ = fs::remove_dir_all(&root);
     let _ = fs::remove_dir_all(&outside);
 }
+
+#[cfg(unix)]
+#[test]
+fn memory_amend_and_move_cli_use_checked_writes_and_report_refusals() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = fixture("maintain");
+    fs::create_dir_all(root.join("memory/logs")).unwrap();
+    fs::create_dir_all(root.join("scripts")).unwrap();
+    let gate = root.join("scripts/check-memory-index.sh");
+    fs::write(&gate, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&gate, fs::Permissions::from_mode(0o755)).unwrap();
+    let finder = root.join("bin/dsh-belfind");
+    fs::write(&finder, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&finder, fs::Permissions::from_mode(0o755)).unwrap();
+    let row = "- **Old lookup.** (2026-01-01) — `docs/subject.md`";
+    let memory = format!(
+        "# Index\n\n## Read these first when something looks wrong\n\n## Subject facts\n{row}\n"
+    );
+    let owner = "# Subject\n\n## Notes\nOld wording.\nRemove this sentence.\n";
+    fs::write(root.join("MEMORY.md"), &memory).unwrap();
+    fs::write(root.join("docs/subject.md"), owner).unwrap();
+
+    let out = run(
+        &root,
+        &[
+            "memory-amend",
+            "--owner",
+            "docs/subject.md",
+            "--old",
+            "Old wording.",
+            "--new-text",
+            "New wording.",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("docs/subject.md")).unwrap(),
+        owner.replace("Old wording.", "New wording.")
+    );
+    let out = run(
+        &root,
+        &[
+            "memory-amend",
+            "--owner",
+            "docs/subject.md",
+            "--old",
+            "Remove this sentence.",
+            "--new-text",
+            "",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("docs/subject.md")).unwrap(),
+        "# Subject\n\n## Notes\nNew wording.\n\n"
+    );
+    let out = run(
+        &root,
+        &[
+            "memory-move",
+            "--row",
+            row,
+            "--owner",
+            "docs/subject.md",
+            "--anchor",
+            "Notes",
+            "--text",
+            "Dated finding.",
+            "--date",
+            "2026-12-20",
+            "--provenance",
+            "fixture",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("MEMORY.md")).unwrap(),
+        memory.replace(&(row.to_string() + "\n"), "")
+    );
+    assert!(fs::read_to_string(root.join("docs/subject.md"))
+        .unwrap()
+        .contains("- **2026-12-20** — Dated finding.\n  Source: fixture"));
+    let after = fs::read_to_string(root.join("docs/subject.md")).unwrap();
+    let out = run(
+        &root,
+        &[
+            "memory-move",
+            "--row",
+            row,
+            "--owner",
+            "docs/subject.md",
+            "--anchor",
+            "Notes",
+            "--text",
+            "Again.",
+            "--provenance",
+            "fixture",
+        ],
+    );
+    assert!(!out.status.success());
+    assert_eq!(
+        fs::read_to_string(root.join("docs/subject.md")).unwrap(),
+        after
+    );
+    let _ = fs::remove_dir_all(&root);
+}
