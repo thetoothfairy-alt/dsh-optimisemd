@@ -280,9 +280,24 @@ fn redirects_stay_inside_the_workspace_and_name_regular_files() {
     assert!(run(&root, &["docs-check"]).status.success());
     fs::write(root.join("docs/a.md"), "[x](real.md?plain=1#rule)\n").unwrap();
     assert!(run(&root, &["docs-check"]).status.success());
-    fs::write(root.join("docs/what?.md"), "# Named with a question mark\n").unwrap();
-    fs::write(root.join("docs/a.md"), "[x](what%3F.md)\n").unwrap();
-    assert!(run(&root, &["docs-check"]).status.success());
+    fs::write(
+        root.join("docs/what#.md"),
+        "# Named with a reserved delimiter\n",
+    )
+    .unwrap();
+    fs::write(root.join("docs/a.md"), "[x](what%23.md)\n").unwrap();
+    let out = run(&root, &["docs-check"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    fs::write(root.join("docs/a.md"), "[x](real.md%3Fplain=1)\n").unwrap();
+    let out = run(&root, &["docs-check"]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("missing local target: real.md%3Fplain=1")
+    );
     let _ = fs::remove_dir_all(outside);
 }
 
