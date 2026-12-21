@@ -361,19 +361,19 @@ fn checked_write(
     touched: &[String],
 ) -> Result<(), RepoError> {
     backup(repo.root(), action, &changes)?;
-    let outcome = crate::txn::apply_at(&repo.root(), changes, || {
+    let outcome = crate::txn::apply_at(repo.root(), changes, || {
         repo.run_memory_gate()?;
-        refresh_discovery(&repo.root())
+        refresh_discovery(repo.root())
     });
     match outcome {
         Ok(()) => {
-            let _ = crate::audit::record(&repo.root(), action, "applied", touched);
+            let _ = crate::audit::record(repo.root(), action, "applied", touched);
             Ok(())
         }
         Err(e) => {
-            let _ = crate::audit::record(&repo.root(), action, &e.rollback_status(), touched);
+            let _ = crate::audit::record(repo.root(), action, e.rollback_status(), touched);
             // The first refresh may have written a partial index. Rebuild it after restoring evidence.
-            let _ = refresh_discovery(&repo.root());
+            let _ = refresh_discovery(repo.root());
             Err(invalid(e.to_string()))
         }
     }
@@ -401,7 +401,7 @@ impl Repo {
                 "provenance must be one nonempty line naming the source",
             ));
         }
-        let (owner, path) = owner_path(&self.root(), owner)?;
+        let (owner, path) = owner_path(self.root(), owner)?;
         let before = read_text(&path)?;
         if before.contains(text) {
             return Err(RepoError::Duplicate(text.chars().take(80).collect()));
@@ -420,7 +420,7 @@ impl Repo {
             .join("\n");
         let block = format!("- **{date}** — {body}\n  Source: {}", provenance.trim());
         let after = insert_in_section(&before, anchor, &block)?;
-        let change = Change::put(&self.root(), &owner, after.into_bytes())
+        let change = Change::put(self.root(), &owner, after.into_bytes())
             .map_err(|e| invalid(e.to_string()))?;
         checked_write(self, "record", vec![change], std::slice::from_ref(&owner))?;
         Ok(Recorded {
@@ -440,12 +440,12 @@ impl Repo {
         if owner == "MEMORY.md" {
             let before = read_text(&self.root().join(owner))?;
             let after = memory_after_edit(&before, old, new)?;
-            let change = Change::put(&self.root(), owner, after.as_bytes().to_vec())
+            let change = Change::put(self.root(), owner, after.as_bytes().to_vec())
                 .map_err(|e| invalid(e.to_string()))?;
             let mut changes = vec![change];
             let mut touched = vec!["MEMORY.md".to_string()];
             if let Some(counts_change) =
-                reconciled_counts(&self.root(), &self.root().join(counts::DOC), &after)?
+                reconciled_counts(self.root(), &self.root().join(counts::DOC), &after)?
             {
                 changes.push(counts_change);
                 touched.push(counts::DOC.to_string());
@@ -458,7 +458,7 @@ impl Repo {
         if owner == counts::DOC {
             return Err(invalid("the memory process document is not evidence; edit its prose outside the memory tools and regenerate counts separately"));
         }
-        let (owner, path) = owner_path(&self.root(), owner)?;
+        let (owner, path) = owner_path(self.root(), owner)?;
         let before = read_text(&path)?;
         let hits = occurrences(&before, old);
         if hits.len() != 1 {
@@ -472,7 +472,7 @@ impl Repo {
         if after.trim().is_empty() {
             return Err(invalid("that change would empty the owner; remove the document through its own lifecycle instead"));
         }
-        let change = Change::put(&self.root(), &owner, after.into_bytes())
+        let change = Change::put(self.root(), &owner, after.into_bytes())
             .map_err(|e| invalid(e.to_string()))?;
         checked_write(
             self,
@@ -510,7 +510,7 @@ impl Repo {
                 "the memory process document is not an evidence owner",
             ));
         }
-        let (owner, path) = owner_path(&self.root(), owner)?;
+        let (owner, path) = owner_path(self.root(), owner)?;
         let before = read_text(&path)?;
         if before.contains(text) {
             return Err(RepoError::Duplicate(text.chars().take(80).collect()));
@@ -532,14 +532,14 @@ impl Repo {
         let memory_before = read_text(&self.root().join("MEMORY.md"))?;
         let memory_after = memory_after_edit(&memory_before, row, "")?;
         let mut changes = vec![
-            Change::put(&self.root(), &owner, owner_after.into_bytes())
+            Change::put(self.root(), &owner, owner_after.into_bytes())
                 .map_err(|e| invalid(e.to_string()))?,
-            Change::put(&self.root(), "MEMORY.md", memory_after.as_bytes().to_vec())
+            Change::put(self.root(), "MEMORY.md", memory_after.as_bytes().to_vec())
                 .map_err(|e| invalid(e.to_string()))?,
         ];
         let mut touched = vec![owner.clone(), "MEMORY.md".to_string()];
         if let Some(counts_change) =
-            reconciled_counts(&self.root(), &self.root().join(counts::DOC), &memory_after)?
+            reconciled_counts(self.root(), &self.root().join(counts::DOC), &memory_after)?
         {
             changes.push(counts_change);
             touched.push(counts::DOC.to_string());
@@ -572,7 +572,7 @@ impl Repo {
                 "date must be a real calendar date in YYYY-MM-DD form",
             ));
         }
-        let (owner, path) = owner_path(&self.root(), owner)?;
+        let (owner, path) = owner_path(self.root(), owner)?;
         let evidence = read_text(&path)?;
         let evidence_lines: Vec<&str> = evidence.lines().collect();
         anchor_line(&evidence_lines, anchor)?;
@@ -597,12 +597,12 @@ impl Repo {
             return Err(RepoError::Duplicate(text.chars().take(80).collect()));
         }
         let after = insert_in_section(&before, heading_text(WARNINGS), &row)?;
-        let change = Change::put(&self.root(), "MEMORY.md", after.as_bytes().to_vec())
+        let change = Change::put(self.root(), "MEMORY.md", after.as_bytes().to_vec())
             .map_err(|e| invalid(e.to_string()))?;
         let mut changes = vec![change];
         let mut touched = vec!["MEMORY.md".to_string()];
         if let Some(counts_change) =
-            reconciled_counts(&self.root(), &self.root().join(counts::DOC), &after)?
+            reconciled_counts(self.root(), &self.root().join(counts::DOC), &after)?
         {
             changes.push(counts_change);
             touched.push(counts::DOC.to_string());
@@ -658,12 +658,12 @@ impl Repo {
             .filter(|(i, _)| *i != hits[0])
             .map(|(_, l)| *l)
             .collect::<String>();
-        let change = Change::put(&self.root(), "MEMORY.md", after.as_bytes().to_vec())
+        let change = Change::put(self.root(), "MEMORY.md", after.as_bytes().to_vec())
             .map_err(|e| invalid(e.to_string()))?;
         let mut changes = vec![change];
         let mut touched = vec!["MEMORY.md".to_string()];
         if let Some(counts_change) =
-            reconciled_counts(&self.root(), &self.root().join(counts::DOC), &after)?
+            reconciled_counts(self.root(), &self.root().join(counts::DOC), &after)?
         {
             changes.push(counts_change);
             touched.push(counts::DOC.to_string());
