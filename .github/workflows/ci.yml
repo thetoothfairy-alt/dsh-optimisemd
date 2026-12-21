@@ -5,9 +5,17 @@ on:
     branches: [main]
   pull_request:
 
+# The gate tests need a POSIX shell: fail loudly if an image loses one instead of skipping.
+env:
+  REQUIRE_SHELL: "1"
+
 jobs:
   rust:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -18,7 +26,11 @@ jobs:
       - run: cargo test --release
 
   node:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     needs: rust
     steps:
       - uses: actions/checkout@v4
