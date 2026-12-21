@@ -19,6 +19,20 @@ platform.
 | `memory_amend` | one existing owning document — replaces or removes one exact passage; on `MEMORY.md` only one complete ordinary lookup row outside warnings; reconciles affected counts | correcting or removing existing evidence wording, or withdrawing a retained lookup row; not for appending a fact or changing a warning |
 | `memory_move` | one ordinary lookup row in `MEMORY.md` → one dated evidence entry with its source in an existing owner's uniquely named section; reconciles affected counts | deliberately relocating a retained lookup row; never automatic and never creates an owner or heading |
 
+## Prompt audit
+
+The plugin also registers `prompt-audit`, an on-demand skill for reviewing the wording that steers a
+model. Ask for an audit of project prompts or agent instructions, tool descriptions, or the request
+settings and assembly code that builds them. The review reports the highest-impact findings with
+evidence and a proposed unified diff. It is an advisory procedure executed by the model: it does not
+scan automatically, run project code or prompts, or measure whether a change helps. Compatibility
+with the target model, project, and other instructions comes first; brevity is not the goal, and a
+proposed change may add text. Nothing is edited without explicit consent. Deliberately set gates and
+safety, security, and permission controls are protected.
+
+This is separate from the memory tools and repository maintenance: it audits instruction quality,
+not stored facts, document links, or memory hygiene.
+
 ## Command line
 
 The same crate ships `dsh-optimisemd`, the binary the workspace's nightlies call:
@@ -117,7 +131,9 @@ model calls memory tool ──▶ lib/action.mjs ──▶ native addon ──�
   replace/remove, audit rows, snapshot rendering, import from `dsh-memento`.
 - `crates/optimisemd-node` — the N-API addon (napi-rs), exposed as `MemoryStore`.
 - `lib/native.mjs`, `lib/action.mjs` — host-free halves: addon lookup, DB path, tool body.
-- `index.mjs` — the cordis plugin: `apply` registers the tool and the snapshot section.
+- `index.mjs` — the cordis plugin: `apply` registers the tools, the snapshot section, and the
+  on-demand `prompt-audit` skill. `lib/prompt-audit.mjs` supplies its registration metadata;
+  `skills/prompt-audit/SKILL.md` holds the procedure read at invocation time.
 - `cordis.patch.yml` — the bundle patch `dsh` composes.
 
 The snapshot is frozen per session (a WeakMap keyed by the session), so a mid-session write never

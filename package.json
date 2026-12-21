@@ -17,6 +17,7 @@
     "index.d.ts",
     "cordis.patch.yml",
     "lib",
+    "skills",
     "native",
     "scripts",
     "README.md",

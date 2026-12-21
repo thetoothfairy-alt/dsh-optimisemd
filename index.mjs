@@ -1,11 +1,13 @@
 // dsh-optimisemd — tier-0 memory for DSH: a Rust store behind a native addon, plus the frozen snapshot the
-// session reads at its first assembly. The host surface is small on purpose: tools + systemPrompt.
+// session reads at its first assembly. The host surface is small on purpose: tools + systemPrompt, plus an optional
+// runtime skill when the host offers a skill registry.
 // Everything that can be wrong (caps, unique-match, audit) lives in Rust, and the host-free halves live
 // in lib/ so they can be tested without a harness.
 
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import Schema from '@deepseek-ai/schemastery'
 import { dbPathOf, loadNative } from './lib/native.mjs'
+import { registerPromptAuditSkill } from './lib/prompt-audit.mjs'
 import { MEMORY_DESCRIPTION, MEMORY_OUTPUT_SCHEMA, MEMORY_PARAMETERS, executeMemoryAction } from './lib/action.mjs'
 import { RECORD_DESCRIPTION, RECORD_OUTPUT_SCHEMA, RECORD_PARAMETERS, WARNING_PARAMETERS, WARNING_OUTPUT_SCHEMA, WITHDRAW_PARAMETERS, AMEND_DESCRIPTION, AMEND_PARAMETERS, AMEND_OUTPUT_SCHEMA, MOVE_DESCRIPTION, MOVE_PARAMETERS, MOVE_OUTPUT_SCHEMA, executeRecord, executeKeepInView, executeWithdrawWarning, executeAmend, executeMove, renderRecord, renderWarning, renderAmend, renderMove } from './lib/repo-action.mjs'
 
@@ -83,6 +85,12 @@ export function makeMemoryTool(store, native) {
 }
 
 export function apply(ctx, config = {}) {
+  if (typeof ctx.inject === 'function') {
+    // Optional: a host without a skill registry still gets every memory tool.
+    ctx.inject(['skills'], (scoped) => registerPromptAuditSkill(scoped))
+  } else {
+    registerPromptAuditSkill(ctx)
+  }
   const native = loadNative()
   const budgets = { user: config.userCap ?? DEFAULT_BUDGETS.user, agent: config.agentCap ?? DEFAULT_BUDGETS.agent }
   const store = new native.MemoryStore(dbPathOf(config), budgets.user, budgets.agent)
