@@ -307,11 +307,11 @@ pub fn run_script_with_args(
     {
         return Ok(out);
     }
-    let (shell, name, parent) = shell_for(script)?;
+    let shell = shell_for(script)?;
     Command::new(shell)
-        .arg(&name)
+        .arg(script_argument(script, direct_cwd))
         .args(args)
-        .current_dir(&parent)
+        .current_dir(direct_cwd)
         .output()
 }
 
@@ -330,34 +330,40 @@ pub fn run_script_status(
     {
         return Ok(st);
     }
-    let (shell, name, parent) = shell_for(script)?;
+    let shell = shell_for(script)?;
     Command::new(shell)
-        .arg(&name)
+        .arg(script_argument(script, direct_cwd))
         .args(args)
-        .current_dir(&parent)
+        .current_dir(direct_cwd)
         .status()
 }
 
-/// The shell that may run `script`, the script's name and its directory. Only a shell that proves it
-/// can run a script where the script lives counts: the WSL bridge answers 0 having done nothing,
-/// which would let a red checker pass (2026-11-17).
-fn shell_for(
-    script: &Path,
-) -> std::io::Result<(&'static str, std::ffi::OsString, std::path::PathBuf)> {
-    let parent = script.parent().unwrap_or(Path::new(".")).to_path_buf();
-    let name = script
-        .file_name()
-        .map(std::ffi::OsString::from)
-        .unwrap_or_default();
-    match shells_for_gate()
-        .into_iter()
-        .find(|s| shell_runs_a_script(s, &parent))
-    {
-        Some(shell) => Ok((shell, name, parent)),
-        None => Err(std::io::Error::other(
-            "no usable shell to run the gate (on Windows install Git for Windows)",
-        )),
+/// A shell sees forward slashes, even when Windows supplied the path. A script inside the caller's
+/// directory is named relative to it, so both the script and its own relative paths resolve from
+/// the caller's working directory.
+fn script_argument(script: &Path, direct_cwd: &Path) -> String {
+    let path = script.strip_prefix(direct_cwd).unwrap_or(script);
+    let path = path.to_string_lossy();
+    if cfg!(windows) {
+        path.replace('\\', "/")
+    } else {
+        path.into_owned()
     }
+}
+
+/// The shell that may run `script`. Only a shell that proves it can run a script where the script
+/// lives counts: the WSL bridge answers 0 having done nothing, which would let a red checker pass
+/// (2026-11-17).
+fn shell_for(script: &Path) -> std::io::Result<&'static str> {
+    let parent = script.parent().unwrap_or(Path::new("."));
+    shells_for_gate()
+        .into_iter()
+        .find(|s| shell_runs_a_script(s, parent))
+        .ok_or_else(|| {
+            std::io::Error::other(
+                "no usable shell to run the gate (on Windows install Git for Windows)",
+            )
+        })
 }
 
 #[cfg(test)]
