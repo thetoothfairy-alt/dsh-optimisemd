@@ -196,5 +196,5 @@ test('memory_amend and memory_move run checked maintenance through the registere
     const named = []
     apply({ tools: { register(tool) { named.push(tool.name) } }, systemPrompt: { section() {} } }, { dbPath: join(dir, 'memory.db') })
     for (const name of ['memory', 'memory_save', 'memory_keep_in_view', 'memory_withdraw_warning', 'memory_amend', 'memory_move']) assert.ok(named.includes(name), name)
-  } finally { rmSync(dir, { recursive: true, force: true }) }
+  } finally { try { rmSync(dir, { recursive: true, force: true }) } catch {} }
 })
