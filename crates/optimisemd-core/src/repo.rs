@@ -604,11 +604,11 @@ mod tests {
         fs::create_dir_all(dir.join("memory")).unwrap();
         fs::write(dir.join("MEMORY.md"), "# MEMORY.md\n\n## Read these first\n- **Never touch the live service.** (2026-01-01) — `docs/hard-won.md`\n\n## Subject facts\n- **An existing row.** (2026-01-01) — `docs/memory-details/01.md`\n").unwrap();
         fs::create_dir_all(dir.join("scripts")).unwrap();
+        let gate = dir.join("scripts/check-memory-index.sh");
+        fs::write(&gate, "#!/bin/sh\nexit 0\n").unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let gate = dir.join("scripts/check-memory-index.sh");
-            fs::write(&gate, "#!/bin/sh\nexit 0\n").unwrap();
             fs::set_permissions(&gate, fs::Permissions::from_mode(0o755)).unwrap();
         }
         dir
@@ -752,10 +752,8 @@ mod tests {
         );
         match out {
             Err(RepoError::Invalid(msg)) => {
-                // The rollback is the contract; the checker's own finding only appears when the
-                // gate actually runs (a Windows test host has no workspace shell — it still rolls back).
+                // The rollback is the contract; the checker's own finding must also be reported.
                 assert!(msg.contains("rolled back"), "{msg}");
-                #[cfg(unix)]
                 assert!(msg.contains("planted finding"), "{msg}");
             }
             other => panic!("expected an Invalid error, got {other:?}"),
@@ -929,11 +927,11 @@ mod hardening_tests {
         fs::create_dir_all(dir.join("memory")).unwrap();
         fs::write(dir.join("MEMORY.md"), "# MEMORY.md\n\n## Read these first\n- **Never touch the live service.** (2026-01-01) — `docs/hard-won.md`\n\n## Subject facts\n- **An existing row.** (2026-01-01) — `docs/memory-details/01.md`\n").unwrap();
         fs::create_dir_all(dir.join("scripts")).unwrap();
+        let gate = dir.join("scripts/check-memory-index.sh");
+        fs::write(&gate, "#!/bin/sh\nexit 0\n").unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let gate = dir.join("scripts/check-memory-index.sh");
-            fs::write(&gate, "#!/bin/sh\nexit 0\n").unwrap();
             fs::set_permissions(&gate, fs::Permissions::from_mode(0o755)).unwrap();
         }
         dir
